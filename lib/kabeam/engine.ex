@@ -208,8 +208,8 @@ defmodule Kabeam.Engine do
 
   defp shrink_pass(data, at, chunk, same?) do
     len = min(chunk, byte_size(data) - at)
-    <<head::binary-size(at), _::binary-size(len), tail::binary>> = data
-    candidate = head <> tail
+    {head, rest} = :erlang.split_binary(data, at)
+    candidate = head <> binary_part(rest, len, byte_size(rest) - len)
 
     if same?.(candidate),
       do: shrink_pass(candidate, at, chunk, same?),

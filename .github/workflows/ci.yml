@@ -15,7 +15,7 @@ concurrency:
 jobs:
   test:
     name: Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # newer images have no builds of older OTP versions
     timeout-minutes: 10
     env:
       MIX_ENV: test

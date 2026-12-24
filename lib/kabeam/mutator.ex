@@ -42,19 +42,19 @@ defmodule Kabeam.Mutator do
 
   defp flip_bit(data, size) do
     at = :rand.uniform(size) - 1
-    <<head::binary-size(at), byte, tail::binary>> = data
+    {head, <<byte, tail::binary>>} = :erlang.split_binary(data, at)
     <<head::binary, bxor(byte, 1 <<< (:rand.uniform(8) - 1)), tail::binary>>
   end
 
   defp insert(data, bytes) do
     at = :rand.uniform(byte_size(data) + 1) - 1
-    <<head::binary-size(at), tail::binary>> = data
+    {head, tail} = :erlang.split_binary(data, at)
     <<head::binary, bytes::binary, tail::binary>>
   end
 
   defp overwrite(data, bytes) do
     at = :rand.uniform(byte_size(data)) - 1
-    <<head::binary-size(at), tail::binary>> = data
+    {head, tail} = :erlang.split_binary(data, at)
     drop = min(byte_size(bytes), byte_size(tail))
     <<head::binary, bytes::binary, binary_part(tail, drop, byte_size(tail) - drop)::binary>>
   end
@@ -62,8 +62,8 @@ defmodule Kabeam.Mutator do
   defp delete(data, size) do
     at = :rand.uniform(size) - 1
     len = :rand.uniform(min(size - at, 32))
-    <<head::binary-size(at), _::binary-size(len), tail::binary>> = data
-    <<head::binary, tail::binary>>
+    {head, rest} = :erlang.split_binary(data, at)
+    <<head::binary, binary_part(rest, len, byte_size(rest) - len)::binary>>
   end
 
   defp splice(data, other) do
