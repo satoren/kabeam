@@ -1,0 +1,51 @@
+defmodule Kabeam.CLI do
+  @moduledoc false
+  # What the `mix fuzz.*` tasks have in common.
+
+  @limits [timeout: :integer, memory: :integer]
+
+  def parse!(argv, switches \\ []) do
+    parsed = OptionParser.parse!(argv, strict: switches ++ @limits)
+    Mix.Task.run("app.config")
+    parsed
+  end
+
+  @doc "Loads `fuzz/NAME.exs`. Returns the target and the options for `Kabeam.Engine`."
+  def load(name) do
+    path = Path.join("fuzz", name <> ".exs")
+    unless File.exists?(path), do: Mix.raise("#{path} not found. Create it: mix fuzz.add #{name}")
+
+    target =
+      path
+      |> Code.compile_file()
+      |> Enum.find_value(fn {module, _} ->
+        if function_exported?(module, :__kabeam__, 0), do: module
+      end)
+
+    unless target, do: Mix.raise("#{path} has no module with `use Kabeam.Target`")
+
+    {target,
+     [
+       modules: Keyword.get_lazy(target.__kabeam__(), :instrument, &app_modules/0),
+       corpus_dir: Path.join(["fuzz", "corpus", name]),
+       artifact_dir: Path.join(["fuzz", "artifacts", name])
+     ]}
+  end
+
+  @doc "Expands directories to the files in them."
+  def files(paths) do
+    Enum.flat_map(paths, fn path ->
+      cond do
+        File.dir?(path) -> Kabeam.Engine.list_dir(path)
+        File.regular?(path) -> [path]
+        true -> Mix.raise("#{path} not found")
+      end
+    end)
+  end
+
+  defp app_modules do
+    app = Mix.Project.config()[:app]
+    Application.load(app)
+    Application.spec(app, :modules) || Mix.raise("no modules in #{inspect(app)}; set :instrument")
+  end
+end

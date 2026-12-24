@@ -61,5 +61,10 @@ defmodule Kabeam.Toy do
     raise "after leak"
   end
 
+  # The magic value is not a literal here.
+  def hashed(data) do
+    if :erlang.phash2(data) == :erlang.phash2("s3cr3t" <> "-t0" <> "ken"), do: raise("hashed")
+  end
+
   def safe(data), do: byte_size(data)
 end

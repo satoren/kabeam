@@ -196,6 +196,39 @@ defmodule Kabeam.EngineTest do
     end
   end
 
+  test "the message belongs to the minimized input" do
+    assert %{findings: [%{input: "A", message: message}]} = fuzz(TwoSites, seeds: ["Axyz"])
+    assert message =~ ~s|binary_to_integer("")|
+  end
+
+  test "modules in a sticky directory are skipped" do
+    assert %{findings: [_]} = fuzz(Nested, modules: [:string, Toy])
+    assert_raise ArgumentError, ~r/sticky_directory/, fn -> fuzz(Nested, modules: [:string]) end
+  end
+
+  @tag :tmp_dir
+  test "every branch has its own counter, also beyond one block", %{tmp_dir: dir} do
+    clauses = for n <- 1..300, do: "def f(<<#{n}::16>>), do: #{n}\n"
+    [{module, beam}] = Code.compile_string("defmodule Kabeam.Many do\n#{clauses}end")
+    path = Path.join(dir, "#{module}.beam")
+    File.write!(path, beam)
+    :code.purge(module)
+    :code.delete(module)
+    :code.add_patha(String.to_charlist(dir))
+
+    coverage = Kabeam.Coverage.instrument([module])
+    assert coverage.size == 300
+
+    for n <- 1..300 do
+      assert n == module.f(<<n::16>>)
+      assert {true, 1} = Kabeam.Coverage.collect(coverage)
+      assert {false, 0} = Kabeam.Coverage.collect(coverage)
+      assert n == Enum.count(Kabeam.Coverage.branches(coverage), &elem(&1, 1))
+    end
+
+    :code.del_path(String.to_charlist(dir))
+  end
+
   @tag :tmp_dir
   test "corpus and findings are saved", %{tmp_dir: dir} do
     corpus = Path.join(dir, "corpus")

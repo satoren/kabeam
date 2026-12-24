@@ -36,6 +36,42 @@ end
 
 初期シードは `fuzz/corpus/parser/` に好きな名前のファイルで置きます。
 
+### コマンド
+
+| コマンド | 内容 |
+|---|---|
+| `mix fuzz.add NAME` | ターゲットを作る |
+| `mix fuzz.list` | ターゲットの一覧と、保存済み入力の数を表示する |
+| `mix fuzz.run NAME` | ファジングする |
+| `mix fuzz.run NAME FILE_OR_DIR...` | 保存済みの入力を変異させずに実行する（再現・回帰テスト） |
+| `mix fuzz.tmin NAME FILE` | 失敗する入力を小さくする（ハングとヒープ超過にも使える） |
+| `mix fuzz.cmin NAME` | カバレッジを増やさない入力をコーパスから**削除する**（手書きのシードも対象） |
+| `mix fuzz.coverage NAME` | コーパスが到達していない分岐を行番号で表示する |
+
+オプションは `mix help fuzz.run` などで確認できます。
+
+### 辞書
+
+`fuzz/parser.dict` を置くと自動で読み込みます。別のファイルは `--dict FILE` で指定します。形式はAFL / libFuzzerと同じです。
+
+```
+# コメント
+"SELECT"
+magic="\x89PNG\r\n"
+```
+
+### バイナリ以外を受け取るコード
+
+`Kabeam.Data` で、バイト列から整数・文字列・リストなどを取り出せます。
+
+```elixir
+def fuzz(data) do
+  {limit, data} = Kabeam.Data.integer(data, 1..100)
+  {name, _} = Kabeam.Data.string(data, 20)
+  MyApp.Search.run(name, limit: limit)
+end
+```
+
 ## 仕組み
 
 1. BEAMファイルのdebug infoからErlang抽象コードを取り出し、全clauseの先頭にカウンタを挿入してメモリ上で差し替える
@@ -45,6 +81,7 @@ end
 
 ## 制約
 
+- kernel / stdlib / compilerのモジュールはVMが差し替えを拒否するため、計装しない
 - 単一プロセスで順に実行する（並列化なし）
 - `and` / `or` やガード内の条件は個別の分岐として数えない
 - NIFのクラッシュはVMごと落ちるため捕捉できない。NIFを読み込むモジュールは計装しない

@@ -11,27 +11,34 @@ defmodule Kabeam.Coverage do
 
   @key {__MODULE__, :counters}
 
-  defstruct [:counters, :seen, :size, dict: [], skipped: []]
+  # Slot 0 of every block of this many slots says whether the block was touched,
+  # so that collecting after a run does not have to read every counter.
+  @block 64
+
+  defstruct [:counters, :seen, :size, :blocks, :sites, dict: [], skipped: []]
 
   @doc "Instruments and loads `modules`."
   def instrument(modules) do
-    {compiled, skipped, dict, size} =
-      Enum.reduce(modules, {[], [], [], 0}, fn module, {done, skipped, dict, id} ->
-        case instrument_module(module, id) do
-          {:ok, path, binary, tokens, next_id} ->
-            {[{module, path, binary} | done], skipped, tokens ++ dict, next_id}
+    {compiled, skipped, dict, sites} =
+      Enum.reduce(modules, {[], [], [], []}, fn module, {done, skipped, dict, sites} ->
+        case instrument_module(module, length(sites)) do
+          {:ok, path, binary, tokens, new_sites} ->
+            {[{module, path, binary} | done], skipped, tokens ++ dict, new_sites ++ sites}
 
           {:skip, reason} ->
-            {done, [{module, reason} | skipped], dict, id}
+            {done, [{module, reason} | skipped], dict, sites}
         end
       end)
+
+    size = length(sites)
 
     if size == 0 do
       raise ArgumentError, "no module could be instrumented: #{inspect(skipped)}"
     end
 
     # The counters must exist before any instrumented code can run.
-    counters = :counters.new(size, [:atomics])
+    blocks = div(size - 1, @block - 1) + 1
+    counters = :counters.new(blocks * @block, [:atomics])
     :persistent_term.put(@key, counters)
 
     for {module, path, binary} <- compiled do
@@ -41,8 +48,10 @@ defmodule Kabeam.Coverage do
 
     %__MODULE__{
       counters: counters,
-      seen: :atomics.new(size, signed: false),
+      seen: :atomics.new(blocks * @block, signed: false),
       size: size,
+      blocks: blocks,
+      sites: Enum.reverse(sites),
       dict: Enum.uniq(dict),
       skipped: skipped
     }
@@ -52,16 +61,31 @@ defmodule Kabeam.Coverage do
   Folds the last run into the global map and clears the counters.
   Returns `{new_behaviour?, newly_reached_branches}`.
   """
-  def collect(%__MODULE__{counters: counters, seen: seen, size: size}) do
-    collect(counters, seen, size, false, 0)
+  def collect(%__MODULE__{counters: counters, seen: seen, blocks: blocks}) do
+    collect_blocks(counters, seen, blocks - 1, false, 0)
   end
 
-  defp collect(_counters, _seen, 0, new?, edges), do: {new?, edges}
+  defp collect_blocks(_counters, _seen, -1, new?, edges), do: {new?, edges}
 
-  defp collect(counters, seen, i, new?, edges) do
+  defp collect_blocks(counters, seen, block, new?, edges) do
+    flag = block * @block + 1
+
+    if :counters.get(counters, flag) == 0 do
+      collect_blocks(counters, seen, block - 1, new?, edges)
+    else
+      # Clear the flag first: a stray process may still be counting.
+      :counters.put(counters, flag, 0)
+      {new?, edges} = collect(counters, seen, flag + @block - 1, flag, new?, edges)
+      collect_blocks(counters, seen, block - 1, new?, edges)
+    end
+  end
+
+  defp collect(_counters, _seen, flag, flag, new?, edges), do: {new?, edges}
+
+  defp collect(counters, seen, i, flag, new?, edges) do
     case :counters.get(counters, i) do
       0 ->
-        collect(counters, seen, i - 1, new?, edges)
+        collect(counters, seen, i - 1, flag, new?, edges)
 
       hits ->
         :counters.put(counters, i, 0)
@@ -70,23 +94,32 @@ defmodule Kabeam.Coverage do
 
         cond do
           (old &&& bit) != 0 ->
-            collect(counters, seen, i - 1, new?, edges)
+            collect(counters, seen, i - 1, flag, new?, edges)
 
           old == 0 ->
             :atomics.put(seen, i, bit)
-            collect(counters, seen, i - 1, true, edges + 1)
+            collect(counters, seen, i - 1, flag, true, edges + 1)
 
           true ->
             :atomics.put(seen, i, old ||| bit)
-            collect(counters, seen, i - 1, true, edges)
+            collect(counters, seen, i - 1, flag, true, edges)
         end
     end
   end
 
   @doc "Clears the counters without recording anything."
-  def clear(%__MODULE__{counters: counters, size: size}) do
-    Enum.each(1..size, &:counters.put(counters, &1, 0))
+  def clear(%__MODULE__{counters: counters, blocks: blocks}) do
+    Enum.each(1..(blocks * @block), &:counters.put(counters, &1, 0))
   end
+
+  @doc "Every branch as `{{module, function, arity, line}, reached?}`."
+  def branches(%__MODULE__{seen: seen, sites: sites}) do
+    for {site, id} <- Enum.with_index(sites, 1), do: {site, :atomics.get(seen, slot(id)) != 0}
+  end
+
+  # Branch ids count from 1. Slots do too, and skip the flags.
+  defp slot(id), do: id + div(id - 1, @block - 1) + 1
+  defp flag(id), do: div(id - 1, @block - 1) * @block + 1
 
   # AFL-style hit count buckets, so loops running "much longer" count as new.
   defp bucket(1), do: 1
@@ -102,13 +135,15 @@ defmodule Kabeam.Coverage do
 
   defp instrument_module(module, id) do
     with {:ok, path} <- beam_path(module),
+         :ok <- check_sticky(module),
          {:ok, backend, forms} <- abstract_code(module, path),
          :ok <- check_on_load(forms) do
-      {forms, next_id} = Enum.map_reduce(forms, id, &instrument_form/2)
+      dict = tokens(forms)
+      {forms, {_, sites}} = Enum.map_reduce(forms, {id, []}, &instrument_form(&1, &2, module))
 
       case :compile.noenv_forms(forms, compile_opts(backend)) do
-        {:ok, ^module, binary} -> {:ok, path, binary, tokens(forms), next_id}
-        {:ok, ^module, binary, _warnings} -> {:ok, path, binary, tokens(forms), next_id}
+        {:ok, ^module, binary} -> {:ok, path, binary, dict, sites}
+        {:ok, ^module, binary, _warnings} -> {:ok, path, binary, dict, sites}
         error -> {:skip, {:compile_failed, error}}
       end
     end
@@ -131,6 +166,12 @@ defmodule Kabeam.Coverage do
     end
   end
 
+  # The code server refuses to replace modules of kernel, stdlib and compiler.
+  defp check_sticky(module) do
+    :code.ensure_loaded(module)
+    if :code.is_sticky(module), do: {:skip, :sticky_directory}, else: :ok
+  end
+
   # Reloading a module that loads a NIF is not safe in general.
   defp check_on_load(forms) do
     if Enum.any?(forms, &match?({:attribute, _, :on_load, _}, &1)),
@@ -142,38 +183,46 @@ defmodule Kabeam.Coverage do
   defp compile_opts(:elixir_erl), do: [:binary, :return_errors, :no_auto_import]
   defp compile_opts(_), do: [:binary, :return_errors]
 
-  defp instrument_form({:function, anno, name, arity, clauses}, id) do
-    {clauses, id} = walk(clauses, id)
-    {{:function, anno, name, arity, clauses}, id}
+  # Generated by Elixir and not worth reaching.
+  defp instrument_form({:function, _, :__info__, 1, _} = form, acc, _module), do: {form, acc}
+
+  defp instrument_form({:function, anno, name, arity, clauses}, acc, module) do
+    {clauses, acc} = walk(clauses, acc, {module, name, arity})
+    {{:function, anno, name, arity, clauses}, acc}
   end
 
-  defp instrument_form(form, id), do: {form, id}
+  defp instrument_form(form, acc, _module), do: {form, acc}
 
-  defp walk({:clause, anno, patterns, guards, body}, id) do
+  # `acc` is `{last_id, sites}`, with the site of the last id first.
+  defp walk({:clause, anno, patterns, guards, body}, {id, sites}, {module, name, arity} = mfa) do
     id = id + 1
-    {body, next_id} = walk(body, id)
-    {{:clause, anno, patterns, guards, [bump(id) | body]}, next_id}
+    site = {module, name, arity, :erl_anno.line(anno)}
+    {body, acc} = walk(body, {id, [site | sites]}, mfa)
+    {{:clause, anno, patterns, guards, bump(id) ++ body}, acc}
   end
 
-  defp walk(tuple, id) when is_tuple(tuple) do
-    {list, id} = tuple |> Tuple.to_list() |> walk(id)
-    {List.to_tuple(list), id}
+  defp walk(tuple, acc, mfa) when is_tuple(tuple) do
+    {list, acc} = tuple |> Tuple.to_list() |> walk(acc, mfa)
+    {List.to_tuple(list), acc}
   end
 
-  defp walk([head | tail], id) do
-    {head, id} = walk(head, id)
-    {tail, id} = walk(tail, id)
-    {[head | tail], id}
+  defp walk([head | tail], acc, mfa) do
+    {head, acc} = walk(head, acc, mfa)
+    {tail, acc} = walk(tail, acc, mfa)
+    {[head | tail], acc}
   end
 
-  defp walk(other, id), do: {other, id}
+  defp walk(other, acc, _mfa), do: {other, acc}
 
-  # :counters.add(:persistent_term.get(@key), id, 1)
+  # :counters.add(:persistent_term.get(@key), slot, 1), and the same for the block's flag
   defp bump(id) do
     anno = :erl_anno.set_generated(true, :erl_anno.new(0))
-    key = :erl_parse.abstract(@key)
-    ref = remote_call(anno, :persistent_term, :get, [key])
-    remote_call(anno, :counters, :add, [ref, {:integer, anno, id}, {:integer, anno, 1}])
+    ref = remote_call(anno, :persistent_term, :get, [:erl_parse.abstract(@key)])
+
+    for {function, index} <- [add: slot(id), put: flag(id)] do
+      args = [ref, {:integer, anno, index}, {:integer, anno, 1}]
+      remote_call(anno, :counters, function, args)
+    end
   end
 
   defp remote_call(anno, module, function, args) do
@@ -188,10 +237,6 @@ defmodule Kabeam.Coverage do
     |> literals([])
     |> Enum.uniq()
   end
-
-  # The inserted bumps are not part of the user's code.
-  defp literals({:call, _, {:remote, _, {:atom, _, :counters}, {:atom, _, :add}}, _}, acc),
-    do: acc
 
   defp literals({:string, _, chars}, acc) when is_list(chars) do
     if chars != [] and length(chars) <= 64 and Enum.all?(chars, &(&1 in 0..255)),

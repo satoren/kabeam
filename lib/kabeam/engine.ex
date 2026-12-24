@@ -24,7 +24,7 @@ defmodule Kabeam.Engine do
   Fuzzes `target` until a limit or the first finding is reached.
 
   Options: `:modules` (required), `:seeds`, `:corpus_dir`, `:artifact_dir`,
-  `:runs`, `:max_time` (seconds), `:max_len`, `:timeout` (ms), `:memory` (MB),
+  `:dict` (extra tokens), `:runs`, `:max_time` (seconds), `:max_len`, `:timeout` (ms), `:memory` (MB),
   `:keep_going`, `:seed`, `:quiet`.
 
   Returns `%{execs, edges, total_edges, corpus, findings}`.
@@ -36,18 +36,19 @@ defmodule Kabeam.Engine do
     coverage = Coverage.instrument(Keyword.fetch!(opts, :modules))
     if function_exported?(target, :setup, 0), do: target.setup()
 
+    dict = Enum.uniq((opts[:dict] || []) ++ coverage.dict)
     now = System.monotonic_time(:millisecond)
 
     state = %__MODULE__{
       target: target,
       coverage: coverage,
-      dict: List.to_tuple(coverage.dict),
+      dict: List.to_tuple(dict),
       opts: opts,
       started: now,
       reported: now
     }
 
-    log(state, "seed=#{seed} branches=#{coverage.size} dict=#{length(coverage.dict)}")
+    log(state, "seed=#{seed} branches=#{coverage.size} dict=#{length(dict)}")
 
     for {module, reason} <- coverage.skipped,
         do: log(state, "skipped #{inspect(module)}: #{inspect(reason, limit: 5)}")
@@ -67,6 +68,52 @@ defmodule Kabeam.Engine do
       corpus: Map.values(state.corpus),
       findings: Map.values(state.findings)
     }
+  end
+
+  @doc "Returns the `files` that add no coverage to the others. Smaller files are preferred."
+  def redundant(target, files, opts) do
+    coverage = start(target, opts)
+
+    files
+    |> Enum.sort_by(&{File.stat!(&1).size, &1})
+    |> Enum.reject(fn file ->
+      result = Runner.run(target, File.read!(file), opts)
+      {new?, _} = Coverage.collect(coverage)
+      new? or result != :ok
+    end)
+  end
+
+  @doc "Runs `files` and returns `[{{module, function, arity, line}, reached?}]`, one per branch."
+  def coverage(target, files, opts) do
+    coverage = start(target, opts)
+
+    for file <- files do
+      Runner.run(target, File.read!(file), opts)
+      Coverage.collect(coverage)
+    end
+
+    Coverage.branches(coverage)
+  end
+
+  @doc "Shrinks a failing input. Returns `:ok` if it does not fail, or `{data, crash, path}`."
+  def minimize(target, data, opts) do
+    if function_exported?(target, :setup, 0), do: target.setup()
+
+    case Runner.run(target, data, opts) do
+      :ok ->
+        :ok
+
+      crash ->
+        {data, crash} = shrink(target, data, crash, opts)
+        {data, crash, write(opts[:artifact_dir], "#{elem(crash, 1)}-", data)}
+    end
+  end
+
+  defp start(target, opts) do
+    coverage = Coverage.instrument(Keyword.fetch!(opts, :modules))
+    if function_exported?(target, :setup, 0), do: target.setup()
+    Coverage.clear(coverage)
+    coverage
   end
 
   defp continue(state), do: if(stop?(state), do: {:halt, state}, else: {:cont, state})
@@ -155,7 +202,7 @@ defmodule Kabeam.Engine do
     if Map.has_key?(state.findings, signature) do
       state
     else
-      data = minimize(state, data, crash, signature)
+      {data, crash} = minimize_finding(state, data, crash)
       add_finding(state, signature, elem(crash, 1), data, Runner.format(crash))
     end
   end
@@ -184,45 +231,55 @@ defmodule Kabeam.Engine do
   end
 
   # Retrying hangs and memory blowups would take too long.
-  defp minimize(_state, data, {:crash, kind, _, _}, _) when kind in [:timeout, :killed], do: data
+  defp minimize_finding(_state, data, {:crash, kind, _, _} = crash)
+       when kind in [:timeout, :killed],
+       do: {data, crash}
 
-  defp minimize(state, data, _crash, signature) do
-    same? = fn candidate ->
-      case Runner.run(state.target, candidate, state.opts) do
-        :ok -> false
-        crash -> Runner.signature(crash, state.opts[:modules]) == signature
-      end
-    end
-
-    smaller = shrink(data, max(div(byte_size(data), 2), 1), same?)
+  defp minimize_finding(state, data, crash) do
+    smaller = shrink(state.target, data, crash, state.opts)
     Coverage.clear(state.coverage)
     smaller
   end
 
-  defp shrink(data, chunk, same?) do
-    data = shrink_pass(data, 0, chunk, same?)
-    if chunk == 1, do: data, else: shrink(data, div(chunk, 2), same?)
+  # Returns the crash of the smaller input: its message can differ from the first one.
+  defp shrink(target, data, crash, opts) do
+    signature = Runner.signature(crash, opts[:modules])
+
+    retry = fn candidate ->
+      with {:crash, _, _, _} = crash <- Runner.run(target, candidate, opts),
+           true <- Runner.signature(crash, opts[:modules]) == signature,
+           do: {candidate, crash},
+           else: (_ -> nil)
+    end
+
+    shrink_chunks({data, crash}, max(div(byte_size(data), 2), 1), retry)
   end
 
-  defp shrink_pass(data, at, _chunk, _same?) when at >= byte_size(data), do: data
+  defp shrink_chunks(best, chunk, retry) do
+    best = shrink_pass(best, 0, chunk, retry)
+    if chunk == 1, do: best, else: shrink_chunks(best, div(chunk, 2), retry)
+  end
 
-  defp shrink_pass(data, at, chunk, same?) do
+  defp shrink_pass({data, _} = best, at, _chunk, _retry) when at >= byte_size(data), do: best
+
+  defp shrink_pass({data, _} = best, at, chunk, retry) do
     len = min(chunk, byte_size(data) - at)
     {head, rest} = :erlang.split_binary(data, at)
-    candidate = head <> binary_part(rest, len, byte_size(rest) - len)
 
-    if same?.(candidate),
-      do: shrink_pass(candidate, at, chunk, same?),
-      else: shrink_pass(data, at + chunk, chunk, same?)
+    case retry.(head <> binary_part(rest, len, byte_size(rest) - len)) do
+      nil -> shrink_pass(best, at + chunk, chunk, retry)
+      smaller -> shrink_pass(smaller, at, chunk, retry)
+    end
   end
 
   ## Files and output
 
   defp read_dir(nil), do: []
 
-  defp read_dir(dir) do
-    dir |> Path.join("*") |> Path.wildcard() |> Enum.filter(&File.regular?/1) |> Enum.map(&File.read!/1)
-  end
+  defp read_dir(dir), do: dir |> list_dir() |> Enum.map(&File.read!/1)
+
+  @doc false
+  def list_dir(dir), do: dir |> Path.join("*") |> Path.wildcard() |> Enum.filter(&File.regular?/1)
 
   defp write(nil, _prefix, _data), do: nil
 
