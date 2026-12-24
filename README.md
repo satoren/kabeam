@@ -1,6 +1,6 @@
 # kabeam
 
-A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It has no dependencies. This is an early version.
+A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It has no runtime dependencies. This is an early version.
 
 ## Usage
 
@@ -110,6 +110,7 @@ end
 
 ```sh
 mix test
+mix deps.get && mix docs   # writes the documentation to doc/
 ```
 
 ## License
