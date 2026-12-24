@@ -1,29 +1,23 @@
 # kabeam
 
-cargo fuzz風の、Elixir / Erlang向けカバレッジ誘導ファザー（試作版）。依存ライブラリなし。
+A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It has no dependencies. This is an early version.
 
-## まず動作確認
+## Usage
 
-```sh
-mix test
-```
-
-## 使い方
-
-対象プロジェクトの `mix.exs` に追加します。
+Add it to the `mix.exs` of the project you want to fuzz:
 
 ```elixir
 {:kabeam, path: "../kabeam", only: [:dev, :test], runtime: false}
 ```
 
 ```sh
-mix fuzz.add parser            # fuzz/parser.exs を作る
-mix fuzz.run parser            # 最初の問題が見つかるまで実行
+mix fuzz.add parser            # creates fuzz/parser.exs
+mix fuzz.run parser            # runs until the first finding
 mix fuzz.run parser --max-time 60 --keep-going
-mix fuzz.run parser fuzz/artifacts/parser/error-xxxx   # 再現
+mix fuzz.run parser fuzz/artifacts/parser/error-xxxx   # replays an input
 ```
 
-ターゲットの例:
+A target looks like this:
 
 ```elixir
 defmodule Fuzz.Parser do
@@ -34,37 +28,52 @@ defmodule Fuzz.Parser do
 end
 ```
 
-初期シードは `fuzz/corpus/parser/` に好きな名前のファイルで置きます。
+Put initial seeds in `fuzz/corpus/parser/`, under any file name.
 
-### コマンド
+### Commands
 
-| コマンド | 内容 |
+| Command | What it does |
 |---|---|
-| `mix fuzz.add NAME` | ターゲットを作る |
-| `mix fuzz.list` | ターゲットの一覧と、保存済み入力の数を表示する |
-| `mix fuzz.run NAME` | ファジングする |
-| `mix fuzz.run NAME FILE_OR_DIR...` | 保存済みの入力を変異させずに実行する（再現・回帰テスト） |
-| `mix fuzz.tmin NAME FILE` | 失敗する入力を小さくする（ハングとヒープ超過にも使える） |
-| `mix fuzz.cmin NAME` | カバレッジを増やさない入力をコーパスから**削除する**（手書きのシードも対象） |
-| `mix fuzz.coverage NAME` | コーパスが到達していない分岐を行番号で表示する |
+| `mix fuzz.add NAME` | Creates a target |
+| `mix fuzz.list` | Lists the targets and the number of saved inputs |
+| `mix fuzz.run NAME` | Fuzzes |
+| `mix fuzz.run NAME FILE_OR_DIR...` | Runs saved inputs without mutation, to reproduce a finding or as a regression test |
+| `mix fuzz.tmin NAME FILE` | Shrinks a failing input, including hangs and heap blowups |
+| `mix fuzz.cmin NAME` | **Deletes** corpus inputs that add no coverage, including hand-written seeds |
+| `mix fuzz.coverage NAME` | Shows the lines of the branches that the corpus does not reach |
 
-`mix fuzz.run NAME --jobs 4` で、4つのOSプロセスがコーパスを共有しながら並列に実行します。どれかが問題を見つけると全体が止まります。`--keep-going` では、同じバグを複数のプロセスが報告することがあります。
+`mix fuzz.run NAME --jobs 4` fuzzes in four OS processes that share the corpus. The first finding stops all of them. With `--keep-going`, more than one process may report the same bug.
 
-オプションは `mix help fuzz.run` などで確認できます。
+See `mix help fuzz.run` and so on for the options.
 
-### 辞書
+### Erlang
 
-`fuzz/parser.dict` を置くと自動で読み込みます。別のファイルは `--dict FILE` で指定します。形式はAFL / libFuzzerと同じです。
+Erlang modules in a Mix project (`src/*.erl`) are instrumented like Elixir ones. The target itself is written in Elixir:
+
+```elixir
+defmodule Fuzz.Parser do
+  use Kabeam.Target, instrument: [:my_parser]
+
+  @impl true
+  def fuzz(data), do: :my_parser.parse(data)
+end
+```
+
+There is no rebar3 plugin, so a project that only uses rebar3 needs a `mix.exs` to run the tasks.
+
+### Dictionaries
+
+`fuzz/parser.dict` is read automatically. Use `--dict FILE` for another file. The format is that of AFL and libFuzzer:
 
 ```
-# コメント
+# comment
 "SELECT"
 magic="\x89PNG\r\n"
 ```
 
-### バイナリ以外を受け取るコード
+### Code that does not take a binary
 
-`Kabeam.Data` で、バイト列から整数・文字列・リストなどを取り出せます。
+`Kabeam.Data` reads integers, strings, lists and more from the bytes:
 
 ```elixir
 def fuzz(data) do
@@ -74,25 +83,31 @@ def fuzz(data) do
 end
 ```
 
-## 仕組み
+## How it works
 
-1. BEAMファイルのdebug infoからErlang抽象コードを取り出し、全clauseの先頭にカウンタを挿入してメモリ上で差し替える
-2. コード中の文字列・整数リテラルを辞書として使う
-3. 新しい分岐、または実行回数の桁が変わった入力をコーパスに残して変異させる
-4. 例外、exit、throw、ハング、ヒープ超過、atomリークを検出し、入力を最小化して保存する
+1. It reads the Erlang abstract code from the debug info of each BEAM file, inserts a counter at the start of every clause, and replaces the module in memory.
+2. String and integer literals in the code serve as a dictionary.
+3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated.
+4. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs that cause exceptions, exits and throws are minimized first.
 
-## 制約
+## Limitations
 
-- kernel / stdlib / compilerのモジュールはVMが差し替えを拒否するため、計装しない
-- 1プロセス内では順に実行する。並列化は `--jobs N` で複数のOSプロセスを使う
-- `and` / `or` やガード内の条件は個別の分岐として数えない
-- NIFのクラッシュはVMごと落ちるため捕捉できない。NIFを読み込むモジュールは計装しない
-- atomリークを見つけると `--keep-going` でも停止する。続けるとatom表があふれてVMごと落ちるため
-- 例外の種類と、計装したモジュール内の発生位置が同じクラッシュは、同じバグとして1件だけ報告する
-- ヒープ上限は、ヒープ外に置かれる大きなバイナリを数えない
-- ターゲットが起動した別プロセスのクラッシュは、リンクしていなければ検出しない
-- atomリークの再現には同じ入力1件では足りない。再現実行では `OK` と表示される
+- Modules of kernel, stdlib and compiler are not instrumented, because the VM refuses to replace them.
+- One process runs one input at a time. `--jobs N` uses several OS processes.
+- `and`, `or` and conditions inside guards do not count as branches of their own.
+- A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
+- An atom leak stops the run even with `--keep-going`, because going on would fill the atom table and kill the VM.
+- Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug.
+- The heap limit does not count large binaries, which live outside the heap.
+- A crash in another process started by the target is only detected if that process is linked.
+- One input is not enough to reproduce an atom leak, so replaying it prints `OK`.
 
-## ライセンス
+## Development
+
+```sh
+mix test
+```
+
+## License
 
 [Apache License 2.0](LICENSE)
