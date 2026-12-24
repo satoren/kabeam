@@ -39,6 +39,11 @@ defmodule Kabeam.EngineTest do
     def fuzz(data), do: Toy.strict(data)
   end
 
+  defmodule Hashed do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.hashed(data)
+  end
+
   defmodule Slow do
     use Kabeam.Target
     def fuzz(data), do: Toy.slow(data)
@@ -216,6 +221,19 @@ defmodule Kabeam.EngineTest do
       assert {false, 0} = Kabeam.Coverage.collect(coverage)
       assert n == Enum.count(Kabeam.Coverage.branches(coverage), &elem(&1, 1))
     end
+  end
+
+  @tag :tmp_dir
+  test "inputs that another process saves are picked up", %{tmp_dir: dir} do
+    # Only this input fails, and the engine cannot guess it.
+    spawn_link(fn ->
+      Process.sleep(500)
+      File.write!(Path.join(dir, "from-elsewhere"), "s3cr3t-t0ken")
+    end)
+
+    options = [corpus_dir: dir, runs: nil, max_time: 10]
+    assert %{findings: [%{message: message}]} = fuzz(Hashed, options)
+    assert message =~ "hashed"
   end
 
   @tag :tmp_dir

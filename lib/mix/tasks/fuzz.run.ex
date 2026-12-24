@@ -17,8 +17,12 @@ defmodule Mix.Tasks.Fuzz.Run do
     * `--memory MB` - heap limit per input (default 256)
     * `--max-len BYTES` - largest generated input (default 4096)
     * `--seed N` - random seed
+    * `--jobs N` - fuzz in N processes that share the corpus (default 1)
     * `--dict FILE` - extra tokens, see `Kabeam.Dictionary` (default: `fuzz/NAME.dict`, if present)
     * `--keep-going` - do not stop at the first finding (an atom leak always stops)
+
+  With `--jobs`, `--runs` is the total of all processes. With `--keep-going`, more
+  than one of them may report the same bug.
 
   Exits with status 1 when something was found or an input failed.
   """
@@ -31,19 +35,48 @@ defmodule Mix.Tasks.Fuzz.Run do
     max_len: :integer,
     seed: :integer,
     dict: :string,
+    jobs: :integer,
     keep_going: :boolean
   ]
 
   @impl true
   def run(argv) do
     case Kabeam.CLI.parse!(argv, @switches) do
-      {opts, [name]} -> fuzz(name, opts)
-      {opts, [name | inputs]} -> replay(name, Kabeam.CLI.files(inputs), opts)
-      _ -> Mix.raise("Usage: mix fuzz.run NAME [INPUT...] [options]")
+      {opts, [name]} ->
+        case Keyword.pop(opts, :jobs, 1) do
+          {1, opts} -> fuzz(name, opts)
+          {jobs, opts} when jobs > 1 -> fuzz_parallel(name, opts, jobs)
+          _ -> Mix.raise("--jobs must be at least 1")
+        end
+
+      {opts, [name | inputs]} ->
+        replay(name, Kabeam.CLI.files(inputs), opts)
+
+      _ ->
+        Mix.raise("Usage: mix fuzz.run NAME [INPUT...] [options]")
     end
   end
 
+  defp fuzz_parallel(name, opts, jobs) do
+    # Report mistakes in the target or the dictionary once, not once per process.
+    Kabeam.CLI.load(name)
+    dictionary(name, opts[:dict])
+
+    seed = opts[:seed] || :rand.uniform(1_000_000_000)
+    runs = opts[:runs]
+
+    workers =
+      for index <- 0..(jobs - 1) do
+        opts = Keyword.put(opts, :seed, seed + index)
+        opts = if runs, do: Keyword.put(opts, :runs, div(runs + index, jobs)), else: opts
+        ["fuzz.run", name | OptionParser.to_argv(opts)]
+      end
+
+    if Kabeam.Jobs.run(workers, opts[:keep_going] || false), do: exit({:shutdown, 1})
+  end
+
   defp fuzz(name, opts) do
+    Kabeam.Jobs.watch_parent()
     {target, defaults} = Kabeam.CLI.load(name)
     {file, opts} = Keyword.pop(opts, :dict)
     result = Kabeam.Engine.run(target, opts ++ [dict: dictionary(name, file)] ++ defaults)

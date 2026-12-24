@@ -1,0 +1,66 @@
+defmodule Kabeam.JobsTest do
+  # Runs `mix` in a project of its own, as a user would.
+  use ExUnit.Case, async: true
+
+  @moduletag :tmp_dir
+  @moduletag timeout: 180_000
+
+  setup_all do
+    dir = Path.expand("../tmp/jobs_project", __DIR__)
+    File.rm_rf!(dir)
+    File.mkdir_p!(Path.join(dir, "lib"))
+    File.mkdir_p!(Path.join(dir, "fuzz"))
+
+    File.write!(Path.join(dir, "mix.exs"), """
+    defmodule Sample.MixProject do
+      use Mix.Project
+
+      def project do
+        [app: :sample, version: "0.1.0", deps: [{:kabeam, path: #{inspect(Path.expand("..", __DIR__))}}]]
+      end
+    end
+    """)
+
+    File.write!(Path.join(dir, "lib/sample.ex"), """
+    defmodule Sample do
+      def bug(<<"FU", _::binary>>), do: raise("bug")
+      def bug(_), do: :ok
+      def halt("H" <> _), do: System.halt(3)
+      def halt(_), do: :ok
+      def fine(data), do: byte_size(data)
+    end
+    """)
+
+    for {name, call} <- [bug: "bug(data)", halt: "halt(data)", fine: "fine(data)"] do
+      File.write!(Path.join(dir, "fuzz/#{name}.exs"), """
+      defmodule Fuzz.#{Macro.camelize("#{name}")} do
+        use Kabeam.Target
+        def fuzz(data), do: Sample.#{call}
+      end
+      """)
+    end
+
+    assert {_, 0} = mix(dir, ["compile"])
+    {:ok, dir: dir}
+  end
+
+  defp mix(dir, args),
+    do: System.cmd("mix", args, cd: dir, env: [{"MIX_ENV", "dev"}], stderr_to_stdout: true)
+
+  test "the first finding stops all workers", %{dir: dir} do
+    assert {out, 1} = mix(dir, ["fuzz.run", "bug", "--jobs", "3", "--seed", "1"])
+    assert out =~ ~r/^\[\d\] FOUND error/m
+    assert Path.wildcard(Path.join(dir, "fuzz/artifacts/bug/error-*")) != []
+  end
+
+  test "runs are split, and no finding is success", %{dir: dir} do
+    assert {out, 0} = mix(dir, ["fuzz.run", "fine", "--jobs", "3", "--runs", "1000"])
+    runs = for [_, runs] <- Regex.scan(~r/^\[\d\] #(\d+) cov:/m, out), do: String.to_integer(runs)
+    assert Enum.sort(runs) == [333, 333, 334]
+  end
+
+  test "a VM that dies is reported", %{dir: dir} do
+    assert {out, 1} = mix(dir, ["fuzz.run", "halt", "--jobs", "2", "--seed", "1"])
+    assert out =~ "worker died with status 3"
+  end
+end

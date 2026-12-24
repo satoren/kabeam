@@ -3,6 +3,9 @@ defmodule Kabeam.Engine do
 
   alias Kabeam.{Coverage, Mutator, Runner}
 
+  # How often to print the status and to look for inputs of other processes.
+  @tick 2_000
+
   # Loading modules lazily also creates atoms, so a few growing runs are normal.
   @atom_leak_runs 200
 
@@ -12,7 +15,8 @@ defmodule Kabeam.Engine do
     :dict,
     :opts,
     :started,
-    :reported,
+    :ticked,
+    files: MapSet.new(),
     corpus: %{},
     execs: 0,
     edges: 0,
@@ -26,6 +30,9 @@ defmodule Kabeam.Engine do
   Options: `:modules` (required), `:seeds`, `:corpus_dir`, `:artifact_dir`,
   `:dict` (extra tokens), `:runs`, `:max_time` (seconds), `:max_len`, `:timeout` (ms), `:memory` (MB),
   `:keep_going`, `:seed`, `:quiet`.
+
+  Several OS processes may use the same `:corpus_dir`: each one picks up the
+  inputs that the others save.
 
   Returns `%{execs, edges, total_edges, corpus, findings}`.
   """
@@ -45,7 +52,7 @@ defmodule Kabeam.Engine do
       dict: List.to_tuple(dict),
       opts: opts,
       started: now,
-      reported: now
+      ticked: now
     }
 
     log(state, "seed=#{seed} branches=#{coverage.size} dict=#{length(dict)}")
@@ -53,8 +60,8 @@ defmodule Kabeam.Engine do
     for {module, reason} <- coverage.skipped,
         do: log(state, "skipped #{inspect(module)}: #{inspect(reason, limit: 5)}")
 
-    seeds = Enum.uniq(["" | opts[:seeds] || []] ++ read_dir(opts[:corpus_dir]))
-    state = Enum.reduce_while(seeds, state, fn data, state -> continue(execute(state, data)) end)
+    {state, saved} = new_files(state)
+    state = execute_all(state, Enum.uniq(["" | opts[:seeds] || []] ++ saved))
 
     # Always keep something to mutate, even if no seed hit instrumented code.
     state = if state.corpus == %{}, do: %{state | corpus: %{0 => ""}}, else: state
@@ -116,6 +123,9 @@ defmodule Kabeam.Engine do
     coverage
   end
 
+  defp execute_all(state, inputs),
+    do: Enum.reduce_while(inputs, state, fn data, state -> continue(execute(state, data)) end)
+
   defp continue(state), do: if(stop?(state), do: {:halt, state}, else: {:cont, state})
 
   defp loop(state) do
@@ -124,7 +134,7 @@ defmodule Kabeam.Engine do
     else
       max_len = state.opts[:max_len] || 4096
       data = Mutator.mutate(pick(state.corpus), any(state.corpus), state.dict, max_len)
-      state |> execute(data) |> report() |> loop()
+      state |> execute(data) |> tick() |> loop()
     end
   end
 
@@ -187,8 +197,8 @@ defmodule Kabeam.Engine do
   defp collect(coverage, _result), do: Coverage.collect(coverage)
 
   defp keep(state, data) do
-    write(state.opts[:corpus_dir], "", data)
-    remember(state, data)
+    path = write(state.opts[:corpus_dir], "", data)
+    remember(%{state | files: MapSet.put(state.files, path)}, data)
   end
 
   defp remember(state, data),
@@ -274,9 +284,14 @@ defmodule Kabeam.Engine do
 
   ## Files and output
 
-  defp read_dir(nil), do: []
-
-  defp read_dir(dir), do: dir |> list_dir() |> Enum.map(&File.read!/1)
+  # The contents of corpus files not seen before.
+  defp new_files(state) do
+    dir = state.opts[:corpus_dir]
+    paths = if dir, do: Enum.reject(list_dir(dir), &(&1 in state.files)), else: []
+    # Another process may have deleted a file in the meantime.
+    inputs = for path <- paths, {:ok, data} <- [File.read(path)], do: data
+    {%{state | files: Enum.into(paths, state.files)}, inputs}
+  end
 
   @doc false
   def list_dir(dir), do: dir |> Path.join("*") |> Path.wildcard() |> Enum.filter(&File.regular?/1)
@@ -287,16 +302,24 @@ defmodule Kabeam.Engine do
     hash = data |> :erlang.md5() |> Base.encode16(case: :lower) |> binary_part(0, 16)
     path = Path.join(dir, prefix <> hash)
     File.mkdir_p!(dir)
-    File.write!(path, data)
+
+    unless File.exists?(path) do
+      # Rename, so that other processes never read half a file. `list_dir/1` skips dotfiles.
+      temporary = Path.join(dir, ".#{prefix}#{hash}-#{System.pid()}")
+      File.write!(temporary, data)
+      File.rename!(temporary, path)
+    end
+
     path
   end
 
-  defp report(state) do
+  defp tick(state) do
     now = System.monotonic_time(:millisecond)
 
-    if now - state.reported >= 2_000 do
+    if now - state.ticked >= @tick do
       log(state, status(state))
-      %{state | reported: now}
+      {state, inputs} = new_files(%{state | ticked: now})
+      execute_all(state, inputs)
     else
       state
     end
