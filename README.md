@@ -113,6 +113,14 @@ mix test
 mix deps.get && mix docs   # writes the documentation to doc/
 ```
 
+To release, set `@version` in `mix.exs`, merge that into `main`, and push a tag:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The release workflow runs the tests and publishes to Hex with the `HEX_API_KEY` secret of the `hex` environment. If the package requires approval, a maintainer then approves the staged release on hex.pm.
+
 ## License
 
 [Apache License 2.0](LICENSE)
