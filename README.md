@@ -1,1 +1,117 @@
 # kabeam
+
+A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It has no dependencies. This is an early version.
+
+## Usage
+
+Add it to the `mix.exs` of the project you want to fuzz:
+
+```elixir
+{:kabeam, path: "../kabeam", only: [:dev, :test], runtime: false}
+```
+
+```sh
+mix fuzz.add parser            # creates fuzz/parser.exs
+mix fuzz.run parser            # runs until the first finding
+mix fuzz.run parser --max-time 60 --keep-going
+mix fuzz.run parser fuzz/artifacts/parser/error-xxxx   # replays an input
+```
+
+A target looks like this:
+
+```elixir
+defmodule Fuzz.Parser do
+  use Kabeam.Target, instrument: [MyApp.Parser], allow: [ArgumentError]
+
+  @impl true
+  def fuzz(data), do: MyApp.Parser.parse(data)
+end
+```
+
+Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again.
+
+Put initial seeds in `fuzz/corpus/parser/`, under any file name.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `mix fuzz.add NAME` | Creates a target |
+| `mix fuzz.list` | Lists the targets and the number of saved inputs |
+| `mix fuzz.run NAME` | Fuzzes |
+| `mix fuzz.run NAME FILE_OR_DIR...` | Runs saved inputs without mutation, to reproduce a finding or as a regression test |
+| `mix fuzz.tmin NAME FILE` | Shrinks a failing input, including hangs and heap blowups |
+| `mix fuzz.cmin NAME` | **Deletes** corpus inputs that add no coverage, including hand-written seeds |
+| `mix fuzz.coverage NAME` | Shows the lines of the branches that the corpus does not reach |
+
+`mix fuzz.run NAME --jobs 4` fuzzes in four OS processes that share the corpus. The first finding stops all of them. With `--keep-going`, more than one process may report the same bug.
+
+See `mix help fuzz.run` and so on for the options.
+
+### Erlang
+
+Erlang modules in a Mix project (`src/*.erl`) are instrumented like Elixir ones. The target itself is written in Elixir:
+
+```elixir
+defmodule Fuzz.Parser do
+  use Kabeam.Target, instrument: [:my_parser]
+
+  @impl true
+  def fuzz(data), do: :my_parser.parse(data)
+end
+```
+
+There is no rebar3 plugin, so a project that only uses rebar3 needs a `mix.exs` to run the tasks.
+
+### Dictionaries
+
+`fuzz/parser.dict` is read automatically. Use `--dict FILE` for another file. The format is that of AFL and libFuzzer:
+
+```
+# comment
+"SELECT"
+magic="\x89PNG\r\n"
+```
+
+### Code that does not take a binary
+
+`Kabeam.Data` reads integers, strings, lists and more from the bytes:
+
+```elixir
+def fuzz(data) do
+  {limit, data} = Kabeam.Data.integer(data, 1..100)
+  {name, _} = Kabeam.Data.string(data, 20)
+  MyApp.Search.run(name, limit: limit)
+end
+```
+
+## How it works
+
+1. It reads the Erlang abstract code from the debug info of each BEAM file, inserts a counter at the start of every clause, and replaces the module in memory.
+2. String and integer literals in the code serve as a dictionary.
+3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated.
+4. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs that cause exceptions, exits and throws are minimized first.
+
+## Limitations
+
+- Modules of kernel, stdlib and compiler are not instrumented, because the VM refuses to replace them.
+- One process runs one input at a time. `--jobs N` uses several OS processes.
+- `and`, `or` and conditions inside guards do not count as branches of their own.
+- A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
+- An atom leak stops the run even with `--keep-going`, because going on would fill the atom table and kill the VM.
+- Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug. For a hang, only the function in which it was found counts, so one hang can be reported for several functions.
+- A heap blowup leaves no stack trace, so only the first one per run is reported.
+- An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
+- The heap limit does not count large binaries, which live outside the heap.
+- A crash in another process started by the target is only detected if that process is linked.
+- One input is not enough to reproduce an atom leak, so replaying it prints `OK`.
+
+## Development
+
+```sh
+mix test
+```
+
+## License
+
+[Apache License 2.0](LICENSE)
