@@ -113,6 +113,16 @@ defmodule Kabeam.TasksTest do
     assert ["a", "c", "crash", "crash2"] = Enum.sort(File.ls!(Path.join(dir, "fuzz/corpus/toy")))
   end
 
+  test "fuzz.cmin does not trust the coverage of a hang", %{tmp_dir: dir} do
+    # Both take the same branches, and the hang is the smaller file.
+    target(dir, ~S|slow(String.trim_trailing(data, "-"))|)
+    seed(dir, "hang", "x1")
+    seed(dir, "works", "x---")
+
+    assert {nil, _} = mix(dir, "fuzz.cmin", ["toy", "--timeout", "30"])
+    assert ["hang", "works"] = Enum.sort(File.ls!(Path.join(dir, "fuzz/corpus/toy")))
+  end
+
   test "fuzz.tmin shrinks a hang, which fuzz.run does not", %{tmp_dir: dir} do
     target(dir, "hang(data)")
     File.write!(Path.join(dir, "input"), "xabcdefgh")

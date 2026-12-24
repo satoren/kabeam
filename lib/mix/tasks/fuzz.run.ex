@@ -92,22 +92,25 @@ defmodule Mix.Tasks.Fuzz.Run do
 
   defp replay(name, inputs, opts) do
     {target, _} = Kabeam.CLI.load(name)
-    if function_exported?(target, :setup, 0), do: target.setup()
 
     failed =
-      Enum.count(inputs, fn input ->
-        case Kabeam.Runner.run(target, File.read!(input), opts) do
-          :ok ->
-            Mix.shell().info("OK: #{input}")
-            false
-
-          crash ->
-            Mix.shell().error("FAILED: #{input}\n#{Kabeam.Runner.format(crash)}")
-            true
-        end
+      Kabeam.Setup.with_setup(target, fn -> :ok end, fn ->
+        Enum.count(inputs, &fails?(target, &1, opts))
       end)
 
     if length(inputs) != 1, do: Mix.shell().info("#{length(inputs)} inputs, #{failed} failed")
     if failed > 0, do: exit({:shutdown, 1})
+  end
+
+  defp fails?(target, input, opts) do
+    case Kabeam.Setup.run(target, File.read!(input), opts) do
+      :ok ->
+        Mix.shell().info("OK: #{input}")
+        false
+
+      crash ->
+        Mix.shell().error("FAILED: #{input}\n#{Kabeam.Runner.format(crash)}")
+        true
+    end
   end
 end

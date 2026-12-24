@@ -9,6 +9,10 @@ defmodule Kabeam.Target do
         def fuzz(data), do: MyApp.Parser.parse(data)
       end
 
+  An optional `setup/0` runs once before fuzzing, for example to start a server
+  with `start_link`. If an input crashes that server, it is reported and `setup/0`
+  runs again, so it must be able to run more than once.
+
   Options:
 
     * `:instrument` - modules whose branches guide the fuzzer.

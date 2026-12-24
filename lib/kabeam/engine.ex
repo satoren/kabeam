@@ -1,13 +1,18 @@
 defmodule Kabeam.Engine do
   @moduledoc "The fuzzing loop: pick, mutate, run, keep what reaches new behaviour."
 
-  alias Kabeam.{Coverage, Mutator, Runner}
+  alias Kabeam.{Coverage, Mutator, Runner, Setup}
 
   # How often to print the status and to look for inputs of other processes.
   @tick 2_000
 
-  # Loading modules lazily also creates atoms, so a few growing runs are normal.
-  @atom_leak_runs 200
+  # Lazily loaded modules and small fixed sets of atoms are harmless, so a leak
+  # takes many atoms from many runs. The atom table holds about a million.
+  @atom_leak_atoms 10_000
+  @atom_leak_runs 20
+
+  # Limit for minimizing one finding, in milliseconds. `minimize/3` has none.
+  @shrink_time 60_000
 
   defstruct [
     :target,
@@ -20,6 +25,7 @@ defmodule Kabeam.Engine do
     corpus: %{},
     execs: 0,
     edges: 0,
+    atoms: 0,
     atom_runs: 0,
     findings: %{}
   ]
@@ -40,9 +46,10 @@ defmodule Kabeam.Engine do
     seed = opts[:seed] || :rand.uniform(1_000_000_000)
     :rand.seed(:exsss, seed)
 
-    coverage = Coverage.instrument(Keyword.fetch!(opts, :modules))
-    if function_exported?(target, :setup, 0), do: target.setup()
+    instrumented(target, opts, fn coverage -> fuzz(target, opts, seed, coverage) end)
+  end
 
+  defp fuzz(target, opts, seed, coverage) do
     dict = Enum.uniq((opts[:dict] || []) ++ coverage.dict)
     now = System.monotonic_time(:millisecond)
 
@@ -79,48 +86,54 @@ defmodule Kabeam.Engine do
 
   @doc "Returns the `files` that add no coverage to the others. Smaller files are preferred."
   def redundant(target, files, opts) do
-    coverage = start(target, opts)
+    instrumented(target, opts, fn coverage ->
+      files
+      |> Enum.sort_by(&{File.stat!(&1).size, &1})
+      |> Enum.filter(fn file ->
+        case Setup.run(target, File.read!(file), opts) do
+          :ok ->
+            {new?, _} = Coverage.collect(coverage)
+            not new?
 
-    files
-    |> Enum.sort_by(&{File.stat!(&1).size, &1})
-    |> Enum.reject(fn file ->
-      result = Runner.run(target, File.read!(file), opts)
-      {new?, _} = Coverage.collect(coverage)
-      new? or result != :ok
+          # Kept, but it must not make a working input look redundant.
+          _crash ->
+            Coverage.clear(coverage)
+            false
+        end
+      end)
     end)
   end
 
   @doc "Runs `files` and returns `[{{module, function, arity, line}, reached?}]`, one per branch."
   def coverage(target, files, opts) do
-    coverage = start(target, opts)
+    instrumented(target, opts, fn coverage ->
+      for file <- files do
+        Setup.run(target, File.read!(file), opts)
+        Coverage.collect(coverage)
+      end
 
-    for file <- files do
-      Runner.run(target, File.read!(file), opts)
-      Coverage.collect(coverage)
-    end
-
-    Coverage.branches(coverage)
+      Coverage.branches(coverage)
+    end)
   end
 
   @doc "Shrinks a failing input. Returns `:ok` if it does not fail, or `{data, crash, path}`."
   def minimize(target, data, opts) do
-    if function_exported?(target, :setup, 0), do: target.setup()
+    Setup.with_setup(target, fn -> :ok end, fn ->
+      case Setup.run(target, data, opts) do
+        :ok ->
+          :ok
 
-    case Runner.run(target, data, opts) do
-      :ok ->
-        :ok
-
-      crash ->
-        {data, crash} = shrink(target, data, crash, opts)
-        {data, crash, write(opts[:artifact_dir], "#{elem(crash, 1)}-", data)}
-    end
+        crash ->
+          {data, crash} = shrink(target, data, crash, opts, :infinity)
+          {data, crash, write(opts[:artifact_dir], "#{elem(crash, 1)}-", data)}
+      end
+    end)
   end
 
-  defp start(target, opts) do
+  # What `setup/0` reaches is not the merit of any input, so it is cleared.
+  defp instrumented(target, opts, fun) do
     coverage = Coverage.instrument(Keyword.fetch!(opts, :modules))
-    if function_exported?(target, :setup, 0), do: target.setup()
-    Coverage.clear(coverage)
-    coverage
+    Setup.with_setup(target, fn -> Coverage.clear(coverage) end, fn -> fun.(coverage) end)
   end
 
   defp execute_all(state, inputs),
@@ -161,15 +174,16 @@ defmodule Kabeam.Engine do
 
   defp execute(state, data) do
     atoms = :erlang.system_info(:atom_count)
-    result = Runner.run(state.target, data, state.opts)
-    grew? = :erlang.system_info(:atom_count) > atoms
+    result = Setup.run(state.target, data, state.opts)
+    new_atoms = :erlang.system_info(:atom_count) - atoms
     {new?, edges} = collect(state.coverage, result)
 
     state = %{
       state
       | execs: state.execs + 1,
         edges: state.edges + edges,
-        atom_runs: state.atom_runs + if(grew?, do: 1, else: 0)
+        atoms: state.atoms + new_atoms,
+        atom_runs: state.atom_runs + if(new_atoms > 0, do: 1, else: 0)
     }
 
     state =
@@ -184,7 +198,9 @@ defmodule Kabeam.Engine do
           if new?, do: remember(state, data), else: state
       end
 
-    if grew? and state.atom_runs >= @atom_leak_runs, do: atom_leak(state, data), else: state
+    if new_atoms > 0 and state.atoms >= @atom_leak_atoms and state.atom_runs >= @atom_leak_runs,
+      do: atom_leak(state, data),
+      else: state
   end
 
   # Mutating hangs and memory blowups is too slow, so they are not kept.
@@ -222,7 +238,7 @@ defmodule Kabeam.Engine do
       state
     else
       message =
-        "** atom leak: #{state.atom_runs} runs created new atoms. " <>
+        "** atom leak: #{state.atom_runs} runs created #{state.atoms} new atoms. " <>
           "Look for String.to_atom/1 or binary_to_term/1 on untrusted input."
 
       add_finding(state, :atom_leak, :atom_leak, data, message)
@@ -246,17 +262,36 @@ defmodule Kabeam.Engine do
        do: {data, crash}
 
   defp minimize_finding(state, data, crash) do
-    smaller = shrink(state.target, data, crash, state.opts)
+    # Save it first: the user, `--jobs` or a dying VM can end the process at any time.
+    {original, created?} = save(state.opts[:artifact_dir], "#{elem(crash, 1)}-", data)
+    if original, do: log(state, "\ncrash saved: #{original}, minimizing...")
+
+    deadline = System.monotonic_time(:millisecond) + @shrink_time
+    max_time = state.opts[:max_time]
+    deadline = if max_time, do: min(deadline, state.started + max_time * 1000), else: deadline
+
+    {smaller, crash} = shrink(state.target, data, crash, state.opts, deadline)
     Coverage.clear(state.coverage)
-    smaller
+
+    if System.monotonic_time(:millisecond) >= deadline,
+      do: log(state, "out of time for minimizing, `mix fuzz.tmin` can continue")
+
+    if smaller != data do
+      write(state.opts[:artifact_dir], "#{elem(crash, 1)}-", smaller)
+      if created?, do: File.rm(original)
+    end
+
+    {smaller, crash}
   end
 
   # Returns the crash of the smaller input: its message can differ from the first one.
-  defp shrink(target, data, crash, opts) do
+  # After `deadline` it returns the best input so far. (Any integer < :infinity.)
+  defp shrink(target, data, crash, opts, deadline) do
     signature = Runner.signature(crash, opts[:modules])
 
     retry = fn candidate ->
-      with {:crash, _, _, _} = crash <- Runner.run(target, candidate, opts),
+      with true <- System.monotonic_time(:millisecond) < deadline,
+           {:crash, _, _, _} = crash <- Setup.run(target, candidate, opts),
            true <- Runner.signature(crash, opts[:modules]) == signature,
            do: {candidate, crash},
            else: (_ -> nil)
@@ -296,21 +331,26 @@ defmodule Kabeam.Engine do
   @doc false
   def list_dir(dir), do: dir |> Path.join("*") |> Path.wildcard() |> Enum.filter(&File.regular?/1)
 
-  defp write(nil, _prefix, _data), do: nil
+  defp write(dir, prefix, data), do: dir |> save(prefix, data) |> elem(0)
 
-  defp write(dir, prefix, data) do
+  # Returns the path and whether the file is new.
+  defp save(nil, _prefix, _data), do: {nil, false}
+
+  defp save(dir, prefix, data) do
     hash = data |> :erlang.md5() |> Base.encode16(case: :lower) |> binary_part(0, 16)
     path = Path.join(dir, prefix <> hash)
     File.mkdir_p!(dir)
 
-    unless File.exists?(path) do
+    new? = not File.exists?(path)
+
+    if new? do
       # Rename, so that other processes never read half a file. `list_dir/1` skips dotfiles.
       temporary = Path.join(dir, ".#{prefix}#{hash}-#{System.pid()}")
       File.write!(temporary, data)
       File.rename!(temporary, path)
     end
 
-    path
+    {path, new?}
   end
 
   defp tick(state) do

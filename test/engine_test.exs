@@ -64,6 +64,62 @@ defmodule Kabeam.EngineTest do
     def fuzz(data), do: Toy.leak_and_raise(data)
   end
 
+  defmodule FewAtoms do
+    use Kabeam.Target
+    def fuzz(<<a, b, _::binary>>), do: String.to_atom("few_#{a}_#{rem(b, 8)}")
+    def fuzz(_), do: :ok
+  end
+
+  defmodule Hangs do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.hangs(data)
+  end
+
+  defmodule Quote do
+    use Kabeam.Target
+    def fuzz(<<255, _::binary>> = data), do: raise("bad input: " <> data)
+    def fuzz(_), do: :ok
+  end
+
+  defmodule SeesArtifacts do
+    use Kabeam.Target
+
+    def fuzz("crash" <> _) do
+      {pid, dir} = :persistent_term.get(__MODULE__)
+      send(pid, {:artifacts, File.ls!(dir)})
+      raise "crash"
+    end
+
+    def fuzz(_), do: :ok
+  end
+
+  # Every shorter input hangs.
+  defmodule SlowShrink do
+    use Kabeam.Target
+    def fuzz(data) when byte_size(data) == 300, do: raise("long")
+    def fuzz(""), do: :ok
+    def fuzz(_), do: Process.sleep(:infinity)
+  end
+
+  defmodule WithServer do
+    use Kabeam.Target
+    def setup, do: Kabeam.ToyServer.start_link()
+    def fuzz(data), do: Kabeam.ToyServer.handle(data)
+  end
+
+  defmodule SetupCoverage do
+    use Kabeam.Target
+    def setup, do: Toy.nested("FU")
+    def fuzz(""), do: :ok
+    def fuzz(data), do: Toy.nested(data)
+  end
+
+  defmodule BadSetup do
+    use Kabeam.Target
+    def setup, do: raise("no database")
+    def fuzz(_), do: :ok
+  end
+
   defmodule TaskAllowed do
     use Kabeam.Target, allow: [ArgumentError]
     def fuzz(_data), do: Task.await(Task.async(fn -> raise ArgumentError, "expected" end))
@@ -113,7 +169,7 @@ defmodule Kabeam.EngineTest do
   end
 
   test "atom leaks are reported" do
-    assert %{findings: [%{kind: :atom_leak}]} = fuzz(Atoms, runs: 20_000)
+    assert %{findings: [%{kind: :atom_leak}]} = fuzz(Atoms, runs: 200_000)
   end
 
   test "correct code has no findings" do
@@ -158,15 +214,89 @@ defmodule Kabeam.EngineTest do
   end
 
   test "an atom leak stops the run even with keep_going" do
-    result = fuzz(Atoms, keep_going: true, runs: 20_000)
+    result = fuzz(Atoms, keep_going: true, runs: 200_000)
     assert [%{kind: :atom_leak}] = result.findings
-    assert result.execs < 20_000
+    assert result.execs < 200_000
   end
 
   test "an atom leak is found when every run also crashes" do
-    result = fuzz(LeakAndRaise, keep_going: true, runs: 20_000)
+    result = fuzz(LeakAndRaise, keep_going: true, runs: 200_000)
     assert [:atom_leak, :error] = result.findings |> Enum.map(& &1.kind) |> Enum.sort()
-    assert result.execs < 20_000
+    assert result.execs < 200_000
+  end
+
+  test "a fixed set of atoms is not a leak" do
+    assert %{findings: [], execs: 30_000} = fuzz(FewAtoms, runs: 30_000)
+  end
+
+  test "hangs in different functions are different bugs" do
+    opts = [keep_going: true, timeout: 30, seeds: ["A", "B", "Bx", "C", "Cx", "D"], runs: 7]
+    findings = fuzz(Hangs, opts).findings
+    assert ["A", "B", "C", "D"] = findings |> Enum.map(& &1.input) |> Enum.sort()
+  end
+
+  test "a message that is not valid UTF-8 can be printed" do
+    out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert %{findings: [%{message: message}]} = fuzz(Quote, quiet: false, seeds: [<<255>>])
+        assert String.valid?(message)
+      end)
+
+    assert out =~ ~S(bad input: \xFF)
+  end
+
+  @tag :tmp_dir
+  test "a crash is saved before it is minimized", %{tmp_dir: dir} do
+    # The target looks at the disk itself while the engine shrinks its input.
+    :persistent_term.put(SeesArtifacts, {self(), dir})
+    input = "crash" <> String.duplicate("x", 20)
+    assert %{findings: [%{path: path}]} = fuzz(SeesArtifacts, seeds: [input], artifact_dir: dir)
+
+    assert_received {:artifacts, []}
+    assert_received {:artifacts, ["error-" <> _]}
+    # Only the smaller input stays.
+    assert File.ls!(dir) == [Path.basename(path)]
+    assert File.read!(path) == "crash"
+  end
+
+  test "minimizing respects max_time" do
+    input = String.duplicate("a", 300)
+    options = [seeds: [input], max_time: 1, runs: nil, timeout: 100]
+    {time, result} = :timer.tc(fn -> fuzz(SlowShrink, options) end)
+    assert [%{kind: :error, input: ^input}] = result.findings
+    assert time < 4_000_000
+  end
+
+  describe "setup" do
+    setup do
+      %{level: level} = :logger.get_primary_config()
+      :logger.set_primary_config(:level, :none)
+      on_exit(fn -> :logger.set_primary_config(:level, level) end)
+    end
+
+    test "a server that crashes is reported, and started again" do
+      findings = fuzz(WithServer, keep_going: true, seeds: ["C", "D", "S"], runs: 5_000).findings
+      assert ["C", "D", "S"] = findings |> Enum.map(& &1.input) |> Enum.sort()
+      assert Enum.all?(findings, &(&1.kind == :error))
+      assert Process.whereis(Kabeam.ToyServer) == nil
+    end
+
+    test "a server that crashes after the target has returned is reported" do
+      assert %{findings: [%{kind: :error, input: "S", message: message}]} =
+               fuzz(WithServer, seeds: ["S"])
+
+      assert message =~ "stopped later"
+    end
+
+    test "branches reached by setup are not credited to an input" do
+      result = fuzz(SetupCoverage, seeds: ["FU"], runs: 2)
+      assert "FU" in result.corpus
+      refute "" in result.corpus
+    end
+
+    test "an error in setup is raised" do
+      assert_raise RuntimeError, "no database", fn -> fuzz(BadSetup) end
+    end
   end
 
   describe "crashes in linked processes" do

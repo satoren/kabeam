@@ -22,14 +22,23 @@ defmodule Kabeam.Runner do
       {:DOWN, ^ref, :process, ^pid, reason} -> result(reason, allow)
     after
       timeout ->
+        # Where it hangs. nil if it has just ended.
+        info = Process.info(pid, :current_stacktrace)
         Process.exit(pid, :kill)
 
         receive do
           {:DOWN, ^ref, :process, ^pid, {@tag, result}} -> result
-          {:DOWN, ^ref, :process, ^pid, _} -> {:crash, :timeout, timeout, []}
+          {:DOWN, ^ref, :process, ^pid, _} -> {:crash, :timeout, timeout, stack(info)}
         end
     end
   end
+
+  @doc "The result for something linked to the target that ended with `reason`."
+  def exited(target, reason),
+    do: result(reason, Keyword.get(target.__kabeam__(), :allow, []))
+
+  defp stack({:current_stacktrace, stack}), do: stack
+  defp stack(nil), do: []
 
   defp result({@tag, result}, _allow), do: result
   defp result(:killed, _allow), do: {:crash, :killed, :memory_limit_or_kill, []}
@@ -77,7 +86,21 @@ defmodule Kabeam.Runner do
   def signature({:crash, :error, exception, stack}, modules),
     do: {:error, exception.__struct__, location(stack, modules)}
 
+  # The stack of a hang is a snapshot of a running loop, so lines and library frames vary.
+  def signature({:crash, :timeout, _, stack}, modules) do
+    own = Enum.find(stack, fn {module, _, _, _} -> module in modules end) || outermost(stack)
+    {:timeout, own && own |> frame() |> Tuple.delete_at(3)}
+  end
+
   def signature({:crash, kind, _reason, stack}, modules), do: {kind, location(stack, modules)}
+
+  # The target's code leaves no frame when it ends in a tail call, so use what it called.
+  defp outermost(stack) do
+    case Enum.split_while(stack, fn {module, _, _, _} -> module != __MODULE__ end) do
+      {[_ | _] = frames, [_ | _]} -> List.last(frames)
+      _ -> nil
+    end
+  end
 
   defp location(stack, modules) do
     {library, rest} = Enum.split_while(stack, fn {module, _, _, _} -> module not in modules end)
@@ -98,10 +121,25 @@ defmodule Kabeam.Runner do
     {module, function, arity, info[:line]}
   end
 
-  def format({:crash, :timeout, ms, _}), do: "** timeout: no result within #{ms} ms"
+  @doc "Always valid UTF-8, although messages often quote the input."
+  def format(crash), do: crash |> message() |> printable(<<>>)
 
-  def format({:crash, :killed, _, _}),
+  defp message({:crash, :timeout, ms, stack}) do
+    frames = Enum.take_while(stack, fn {module, _, _, _} -> module != __MODULE__ end)
+    text = "** timeout: no result within #{ms} ms"
+    if frames == [], do: text, else: text <> "\n" <> Exception.format_stacktrace(frames)
+  end
+
+  defp message({:crash, :killed, _, _}),
     do: "** killed: heap limit exceeded (or killed by the target)"
 
-  def format({:crash, kind, reason, stack}), do: Exception.format(kind, reason, stack)
+  defp message({:crash, kind, reason, stack}), do: Exception.format(kind, reason, stack)
+
+  defp printable(<<char::utf8, rest::binary>>, acc),
+    do: printable(rest, <<acc::binary, char::utf8>>)
+
+  defp printable(<<byte, rest::binary>>, acc),
+    do: printable(rest, <<acc::binary, "\\x", Base.encode16(<<byte>>)::binary>>)
+
+  defp printable(<<>>, acc), do: acc
 end

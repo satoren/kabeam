@@ -28,6 +28,8 @@ defmodule Fuzz.Parser do
 end
 ```
 
+Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again.
+
 Put initial seeds in `fuzz/corpus/parser/`, under any file name.
 
 ### Commands
@@ -97,7 +99,9 @@ end
 - `and`, `or` and conditions inside guards do not count as branches of their own.
 - A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
 - An atom leak stops the run even with `--keep-going`, because going on would fill the atom table and kill the VM.
-- Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug.
+- Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug. For a hang, only the function in which it was found counts, so one hang can be reported for several functions.
+- A heap blowup leaves no stack trace, so only the first one per run is reported.
+- An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
 - The heap limit does not count large binaries, which live outside the heap.
 - A crash in another process started by the target is only detected if that process is linked.
 - One input is not enough to reproduce an atom leak, so replaying it prints `OK`.

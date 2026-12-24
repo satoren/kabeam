@@ -46,6 +46,16 @@ defmodule Kabeam.Toy do
   def slow("x" <> rest), do: Process.sleep(byte_size(rest) * 10_000)
   def slow(_), do: :no
 
+  def hangs("A" <> _), do: hang_a()
+  def hangs("B" <> _), do: hang_b()
+  # Tail calls, which leave no frame of this module.
+  def hangs("C" <> _), do: Process.sleep(:infinity)
+  def hangs("D" <> _), do: Enum.each(["x"], &Process.sleep(byte_size(&1) * 100_000))
+  def hangs(_), do: :no
+
+  defp hang_a, do: {:a, Process.sleep(:infinity)}
+  defp hang_b, do: {:b, Process.sleep(:infinity)}
+
   # The same library function fails at two places.
   def two_sites("A" <> rest), do: {:a, String.to_integer(rest)}
   def two_sites("B" <> rest), do: {:b, String.to_integer(rest)}
