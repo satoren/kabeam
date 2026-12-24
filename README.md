@@ -7,7 +7,7 @@ A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It h
 Add it to the `mix.exs` of the project you want to fuzz:
 
 ```elixir
-{:kabeam, path: "../kabeam", only: [:dev, :test], runtime: false}
+{:kabeam, "~> 0.1", only: [:dev, :test], runtime: false}
 ```
 
 ```sh
