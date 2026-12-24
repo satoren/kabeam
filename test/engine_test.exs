@@ -2,7 +2,7 @@ defmodule Kabeam.EngineTest do
   # Instrumentation and counters are global to the VM.
   use ExUnit.Case, async: false
 
-  alias Kabeam.{Engine, Toy}
+  alias Kabeam.{Engine, Many, Toy}
 
   defmodule Nested do
     use Kabeam.Target
@@ -206,27 +206,16 @@ defmodule Kabeam.EngineTest do
     assert_raise ArgumentError, ~r/sticky_directory/, fn -> fuzz(Nested, modules: [:string]) end
   end
 
-  @tag :tmp_dir
-  test "every branch has its own counter, also beyond one block", %{tmp_dir: dir} do
-    clauses = for n <- 1..300, do: "def f(<<#{n}::16>>), do: #{n}\n"
-    [{module, beam}] = Code.compile_string("defmodule Kabeam.Many do\n#{clauses}end")
-    path = Path.join(dir, "#{module}.beam")
-    File.write!(path, beam)
-    :code.purge(module)
-    :code.delete(module)
-    :code.add_patha(String.to_charlist(dir))
-
-    coverage = Kabeam.Coverage.instrument([module])
+  test "every branch has its own counter, also beyond one block" do
+    coverage = Kabeam.Coverage.instrument([Many])
     assert coverage.size == 300
 
     for n <- 1..300 do
-      assert n == module.f(<<n::16>>)
+      assert n == Many.f(<<n::16>>)
       assert {true, 1} = Kabeam.Coverage.collect(coverage)
       assert {false, 0} = Kabeam.Coverage.collect(coverage)
       assert n == Enum.count(Kabeam.Coverage.branches(coverage), &elem(&1, 1))
     end
-
-    :code.del_path(String.to_charlist(dir))
   end
 
   @tag :tmp_dir

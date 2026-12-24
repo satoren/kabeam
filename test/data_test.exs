@@ -4,7 +4,11 @@ defmodule Kabeam.DataTest do
   alias Kabeam.Data
 
   test "integer stays in range and uses only the bytes it needs" do
-    for a <- 0..255, do: assert({n, "z"} = Data.integer(<<a, ?z>>, -3..10)) && assert(n in -3..10)
+    for a <- 0..255 do
+      assert {n, "z"} = Data.integer(<<a, ?z>>, -3..10)
+      assert n in -3..10
+    end
+
     assert {256, "z"} = Data.integer(<<1, 0, ?z>>, 0..65_535)
     assert {7, "z"} = Data.integer("z", 7..7)
     assert for(a <- 0..255, do: elem(Data.integer(<<a>>, 0..255), 0)) == Enum.to_list(0..255)
