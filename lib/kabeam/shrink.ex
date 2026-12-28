@@ -6,8 +6,13 @@ defmodule Kabeam.Shrink do
 
   @doc """
   Returns the smallest input found and its crash, whose message can differ from the first one.
-  After `deadline`, or when the target leaves too many processes behind, it returns the best
-  input so far. (Any integer < :infinity.) Needs the option `:processes`, see `Kabeam.Leak`.
+  The third element says why it had to stop early, with the best input so far, or is nil:
+
+    * `:time` - it is after `deadline` (any integer < :infinity)
+    * `:leak` - the target leaves too many processes behind
+    * `{:setup, message}` - `setup/0` failed when it was called again
+
+  Needs the option `:processes`, see `Kabeam.Leak`.
   """
   def run(target, data, crash, opts, deadline) do
     signature = Runner.signature(crash, opts[:modules])
@@ -19,34 +24,42 @@ defmodule Kabeam.Shrink do
            else: (_ -> nil)
     end
 
-    stop? = fn ->
-      System.monotonic_time(:millisecond) >= deadline or Leak.processes?(opts, deadline)
+    stop = fn ->
+      cond do
+        System.monotonic_time(:millisecond) >= deadline -> :time
+        Leak.processes?(opts, deadline) -> :leak
+        (ready = Setup.ready()) != :ok -> {:setup, ready}
+        true -> nil
+      end
     end
 
-    chunks({data, crash}, max(div(byte_size(data), 2), 1), retry, stop?)
+    {{data, crash}, reason} =
+      chunks({data, crash}, max(div(byte_size(data), 2), 1), retry, stop)
+
+    {data, crash, reason}
   end
 
-  defp chunks(best, chunk, retry, stop?) do
-    case pass(best, 0, chunk, retry, stop?) do
-      {:stop, best} -> best
-      {:done, best} when chunk == 1 -> best
-      {:done, best} -> chunks(best, div(chunk, 2), retry, stop?)
+  defp chunks(best, chunk, retry, stop) do
+    case pass(best, 0, chunk, retry, stop) do
+      {best, reason} when reason != nil -> {best, reason}
+      {best, nil} when chunk == 1 -> {best, nil}
+      {best, nil} -> chunks(best, div(chunk, 2), retry, stop)
     end
   end
 
-  defp pass({data, _} = best, at, _chunk, _retry, _stop?) when at >= byte_size(data),
-    do: {:done, best}
+  defp pass({data, _} = best, at, _chunk, _retry, _stop) when at >= byte_size(data),
+    do: {best, nil}
 
-  defp pass({data, _} = best, at, chunk, retry, stop?) do
-    if stop?.() do
-      {:stop, best}
+  defp pass({data, _} = best, at, chunk, retry, stop) do
+    if reason = stop.() do
+      {best, reason}
     else
       len = min(chunk, byte_size(data) - at)
       {head, rest} = :erlang.split_binary(data, at)
 
       case retry.(head <> binary_part(rest, len, byte_size(rest) - len)) do
-        nil -> pass(best, at + chunk, chunk, retry, stop?)
-        smaller -> pass(smaller, at, chunk, retry, stop?)
+        nil -> pass(best, at + chunk, chunk, retry, stop)
+        smaller -> pass(smaller, at, chunk, retry, stop)
       end
     end
   end

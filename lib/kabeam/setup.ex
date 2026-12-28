@@ -55,16 +55,34 @@ defmodule Kabeam.Setup do
   @doc "Like `Kabeam.Runner.describe/3`, with what `setup/0` starts, also after a crash or a hang."
   def describe(target, data, opts) do
     if function_exported?(target, :describe, 1) do
-      # A finding must be reported in any case. The next run raises the error again.
-      try do
-        started()
-        nil
-      catch
-        kind, reason ->
-          "(setup/0 failed: #{Exception.format_banner(kind, reason, __STACKTRACE__)})"
-      end || Runner.describe(target, data, opts)
+      with :ok <- ready(), do: Runner.describe(target, data, opts)
     end
   end
+
+  @doc "Like `describe/3`, but outside of `with_setup/4`."
+  def describe_alone(target, data, opts) do
+    if function_exported?(target, :describe, 1) do
+      try do
+        with_setup(target, opts, fn -> :ok end, fn -> describe(target, data, opts) end)
+      catch
+        kind, reason -> failure(kind, reason, __STACKTRACE__)
+      end
+    end
+  end
+
+  @doc """
+  Calls `setup/0` again if that is needed. Returns `:ok`, or a message if it failed, as a
+  finding must be reported in any case. The next run then raises the error.
+  """
+  def ready do
+    started()
+    :ok
+  catch
+    kind, reason -> failure(kind, reason, __STACKTRACE__)
+  end
+
+  defp failure(kind, reason, stack),
+    do: "(setup/0 failed: #{Exception.format_banner(kind, reason, stack)})"
 
   defp started do
     state = Process.get(__MODULE__)
@@ -145,7 +163,10 @@ defmodule Kabeam.Setup do
     try do
       target.setup()
     catch
-      kind, reason -> send(parent, {tag, :failed, kind, reason, __STACKTRACE__})
+      kind, reason ->
+        send(parent, {tag, :failed, kind, reason, __STACKTRACE__})
+        # Also ends what it has started so far.
+        exit(:shutdown)
     else
       _ ->
         {:links, links} = Process.info(self(), :links)

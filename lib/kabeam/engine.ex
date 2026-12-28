@@ -165,7 +165,7 @@ defmodule Kabeam.Engine do
           :ok
 
         crash ->
-          {data, crash} = Shrink.run(target, data, crash, opts, :infinity)
+          {data, crash, _} = Shrink.run(target, data, crash, opts, :infinity)
           {data, crash, Files.write(opts[:artifact_dir], "#{elem(crash, 1)}-", data)}
       end
     end)
@@ -407,9 +407,16 @@ defmodule Kabeam.Engine do
     state = %{state | known: known}
 
     if new? do
-      {data, crash, done?} = minimize_finding(state, data, crash)
+      {data, crash, stopped} = minimize_finding(state, data, crash)
       state = add_finding(state, signature, elem(crash, 1), data, Runner.format(crash))
-      unless done?, do: log(state, hint(state, signature))
+
+      case stopped do
+        :time -> log(state, hint(state, signature))
+        {:setup, message} -> log(state, "not fully minimized: #{message}\n")
+        # A leak is reported as a finding of its own.
+        _ -> :ok
+      end
+
       state
     else
       state
@@ -479,7 +486,7 @@ defmodule Kabeam.Engine do
     end
   end
 
-  # Returns whether it had enough time, too.
+  # Returns why it stopped early, too, like `Kabeam.Shrink`.
   defp minimize_finding(state, data, crash) do
     # Save it first: the user, `--jobs` or a dying VM can end the process at any time.
     kind = elem(crash, 1)
@@ -491,7 +498,7 @@ defmodule Kabeam.Engine do
     # Any integer < :infinity.
     deadline = min(deadline, session_end(state))
 
-    {smaller, crash} = Shrink.run(state.target, data, crash, state.opts, deadline)
+    {smaller, crash, stopped} = Shrink.run(state.target, data, crash, state.opts, deadline)
     Coverage.clear(state.coverage)
 
     if smaller != data do
@@ -499,7 +506,7 @@ defmodule Kabeam.Engine do
       if created?, do: File.rm(original)
     end
 
-    {smaller, crash, System.monotonic_time(:millisecond) < deadline}
+    {smaller, crash, stopped}
   end
 
   ## Files and output

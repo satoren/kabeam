@@ -297,6 +297,20 @@ defmodule Kabeam.EngineTest do
     def fuzz(_data), do: Agent.get(__MODULE__, &hd/1)
   end
 
+  # Its server cannot be started twice.
+  defmodule SetupOnce do
+    use Kabeam.Target
+
+    def setup do
+      if :persistent_term.get(__MODULE__), do: raise("lock exists")
+      :persistent_term.put(__MODULE__, true)
+      Agent.start_link(fn -> nil end)
+    end
+
+    def fuzz("HH"), do: Process.sleep(:infinity)
+    def fuzz(data), do: Toy.safe(data)
+  end
+
   defmodule SetupWithoutServer do
     use Kabeam.Target
     def setup, do: send(Kabeam.EngineTest, :setup)
@@ -723,6 +737,27 @@ defmodule Kabeam.EngineTest do
         end)
 
       assert [:ok, :ok, :ok, {:crash, :killed, _, _}, :ok] = results
+    end
+
+    test "a hang is reported if setup then fails" do
+      :persistent_term.put(SetupOnce, false)
+      opts = [seeds: ["HH"], timeout: 50, runs: 100]
+
+      output =
+        ExUnit.CaptureIO.capture_io(fn ->
+          assert %{findings: [%{kind: :timeout, input: "HH"}]} =
+                   fuzz(SetupOnce, [quiet: false] ++ opts)
+        end)
+
+      assert output =~ "FOUND timeout"
+      assert output =~ "lock exists"
+
+      # The next run needs it.
+      :persistent_term.put(SetupOnce, false)
+
+      assert_raise RuntimeError, "lock exists", fn ->
+        fuzz(SetupOnce, [keep_going: true] ++ opts)
+      end
     end
 
     test "setup does not run again after a hang if it started nothing" do

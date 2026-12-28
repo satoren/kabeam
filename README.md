@@ -189,7 +189,7 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 - A heap blowup leaves no stack trace, so only the first one per run is reported, also with `--jobs`.
 - An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
 - A process leak is reported when 10,000 processes that the target started are left and do not end within 10 seconds. Fewer are not reported.
-- The memory limit counts for each process on its own, also for those that the target starts, but not for what `setup/0` and its supervisors start. For those that the target starts, large binaries do not count. If one that is not linked to the target exceeds it, it is killed without a finding.
+- `--memory 0` is no limit. Otherwise it counts for each process on its own, also for those that the target starts, but not for what `setup/0` and its supervisors start. For those that the target starts, large binaries do not count. If one that is not linked to the target exceeds it, it is killed without a finding.
 - Before OTP 27, the memory limit does not count large binaries, which live outside the heap.
 - A crash in another process started by the target is only detected if that process is linked.
 - After a hang, only what is linked to `setup/0` is started again. An application that it started may still be busy, and let other inputs hang as well. If the target catches the timeout of a call itself, the hang is only noticed when a later input fails because of it.

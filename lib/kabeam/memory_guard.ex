@@ -6,21 +6,26 @@ defmodule Kabeam.MemoryGuard do
   # VM would also count for what a supervisor from `setup/0` starts again. So the VM tells
   # this process about each large heap, and it looks at where that process comes from.
 
-  # Callers of callers to look at.
-  @depth 8
-
   @doc "Starts a guard. All processes that exist already, and what they start, are left out."
+  def start(words)
+
+  # No limit. The VM would take this as the smallest one that it supports.
+  def start(0), do: nil
+
   def start(words) do
+    owner = self()
     known = MapSet.new(Process.list())
 
     pid =
-      :erlang.spawn_opt(fn -> loop(known) end, [:link, priority: :high])
+      :erlang.spawn_opt(fn -> loop(owner, known) end, [:link, priority: :high])
 
     # There is only one per VM, so `stop/1` puts back what was there.
     %{pid: pid, words: words, previous: :erlang.system_monitor(pid, large_heap: words)}
   end
 
   @doc "Calls `fun`, which returns more processes to leave out, without a limit."
+  def pause(nil, fun), do: elem(fun.(), 0)
+
   def pause(guard, fun) do
     :erlang.system_monitor(:undefined)
 
@@ -34,56 +39,81 @@ defmodule Kabeam.MemoryGuard do
     end
   end
 
+  def stop(nil), do: :ok
+
   def stop(guard) do
     :erlang.system_monitor(guard.previous)
     Process.unlink(guard.pid)
     Process.exit(guard.pid, :kill)
   end
 
-  defp loop(known) do
+  defp loop(owner, known) do
     receive do
       {:monitor, pid, :large_heap, _info} ->
-        unless known?(pid, known, @depth), do: Process.exit(pid, :kill)
-        loop(known)
+        unless left_out?(pid, owner, known), do: Process.exit(pid, :kill)
+        loop(owner, known)
 
       {:leave_out, from, ref, pids} ->
         send(from, ref)
-        loop(MapSet.union(known, MapSet.new(pids)))
+        loop(owner, MapSet.union(known, MapSet.new(pids)))
 
       _ ->
-        loop(known)
+        loop(owner, known)
     end
   end
 
-  defp known?(_pid, _known, 0), do: false
+  # Whether it is known, or comes from one that is. The owner is known, but also starts the
+  # process of every input, so that does not count.
+  defp left_out?(pid, owner, known),
+    do: pid in known or comes_from?(origins(pid), known, MapSet.new([owner]))
 
-  defp known?(pid, known, depth) do
-    pid in known or
-      case origin(pid) do
-        {:callers, pids} -> Enum.any?(pids, &known?(&1, known, depth - 1))
-        {:ancestors, pids} -> Enum.any?(pids, &(&1 in known))
-      end
+  # Looks at each process once, as all callers of a nested task have callers in common.
+  defp comes_from?([], _known, _seen), do: false
+
+  defp comes_from?([pid | rest], known, seen) do
+    cond do
+      pid in seen -> comes_from?(rest, known, seen)
+      pid in known -> true
+      true -> comes_from?(origins(pid) ++ rest, known, MapSet.put(seen, pid))
+    end
   end
 
-  # A task below a supervisor from `setup/0` still belongs to the input that asked for it.
-  defp origin(pid) do
+  # A task below a supervisor from `setup/0` still belongs to the input that asked for it,
+  # so its callers come first.
+  defp origins(pid) do
     dictionary =
       case Process.info(pid, :dictionary) do
         {:dictionary, dictionary} -> dictionary
         nil -> []
       end
 
-    case {dictionary[:"$callers"], dictionary[:"$ancestors"]} do
-      {[_ | _] = callers, _} -> {:callers, pids(callers)}
-      {_, [_ | _] = ancestors} -> {:ancestors, pids(ancestors)}
-      _ -> {:ancestors, []}
+    case List.keyfind(dictionary, :"$callers", 0) do
+      {_, [_ | _] = callers} ->
+        pids(callers)
+
+      _ ->
+        {_, ancestors} = List.keyfind(dictionary, :"$ancestors", 0, {nil, []})
+        parent(pid) ++ pids(ancestors)
     end
   end
 
-  defp pids(list) do
+  # The only trace of a plain `spawn`.
+  defp parent(pid) do
+    case Process.info(pid, :parent) do
+      {:parent, parent} when is_pid(parent) -> [parent]
+      _ -> []
+    end
+  rescue
+    # Before OTP 25.
+    ArgumentError -> []
+  end
+
+  defp pids(list) when is_list(list) do
     for entry <- list,
         pid = if(is_atom(entry), do: Process.whereis(entry), else: entry),
         is_pid(pid),
         do: pid
   end
+
+  defp pids(_), do: []
 end

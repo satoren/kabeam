@@ -23,7 +23,8 @@ defmodule Mix.Tasks.Fuzz.Run do
     * `--max-time SECONDS`, `--runs N` - when to stop (default: first finding)
     * `--timeout MS` - limit per input (default 1000)
     * `--memory MB` - memory limit per input (default 256), and per process that it
-      starts. Large binaries of the input's own process count from OTP 27 on
+      starts. Large binaries of the input's own process count from OTP 27 on.
+      0 is no limit
     * `--max-len BYTES` - largest generated input (default 4096)
     * `--seed N` - random seed
     * `--all` - fuzz all targets
