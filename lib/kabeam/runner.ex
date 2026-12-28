@@ -54,10 +54,9 @@ defmodule Kabeam.Runner do
   @doc "The exception modules that the target expects."
   def allowed(target), do: Keyword.get(target.__kabeam__(), :allow, [])
 
-  @doc """
-  What the target's `describe/1` says about `data`: `{:ok, text}`, or `{:failed, text}` with
-  the reason. Use `Kabeam.Setup.describe/3`, which starts what it may need.
-  """
+  @doc false
+  # What the target's `describe/1` says about `data`: `{:ok, text}`, or `{:failed, text}` with
+  # the reason. Use `Kabeam.Setup.describe/3`, which starts what it may need.
   def describe(target, data, opts) do
     {pid, ref} = start(fn -> describe(target, data) end, opts)
 

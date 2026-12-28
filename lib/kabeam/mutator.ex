@@ -78,13 +78,16 @@ defmodule Kabeam.Mutator do
     at = :rand.uniform(size - bytes + 1) - 1
     delta = if :rand.uniform(2) == 1, do: :rand.uniform(16), else: -:rand.uniform(16)
     {head, rest} = :erlang.split_binary(data, at)
+    # Not matched with `size(bits)`, as Elixir 1.20 wants a pin there and older versions
+    # do not know it.
+    {number, tail} = :erlang.split_binary(rest, bytes)
 
     if :rand.uniform(2) == 1 do
-      <<n::size(bits), tail::binary>> = rest
-      <<head::binary, n + delta::size(bits), tail::binary>>
+      n = :binary.decode_unsigned(number, :big) + delta
+      <<head::binary, n::size(bits), tail::binary>>
     else
-      <<n::size(bits)-little, tail::binary>> = rest
-      <<head::binary, n + delta::size(bits)-little, tail::binary>>
+      n = :binary.decode_unsigned(number, :little) + delta
+      <<head::binary, n::size(bits)-little, tail::binary>>
     end
   end
 
@@ -95,7 +98,8 @@ defmodule Kabeam.Mutator do
            offset: :rand.uniform(byte_size(data)) - 1
          ) do
       [{at, len}] ->
-        <<head::binary-size(at), digits::binary-size(len), tail::binary>> = data
+        {head, rest} = :erlang.split_binary(data, at)
+        {digits, tail} = :erlang.split_binary(rest, len)
         n = String.to_integer(digits)
 
         changed =
