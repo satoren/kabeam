@@ -262,6 +262,27 @@ defmodule Kabeam.TasksTest do
     assert out =~ "lock exists"
   end
 
+  test "fuzz.tmin says why it could not finish", %{tmp_dir: dir} do
+    File.write!(Path.join(dir, "fuzz/toy.exs"), """
+    defmodule Fuzz.Toy do
+      use Kabeam.Target, instrument: [Kabeam.Toy]
+
+      def setup do
+        if File.exists?("lock"), do: raise("lock exists")
+        File.write!("lock", "")
+        Agent.start_link(fn -> nil end)
+      end
+
+      def fuzz(data), do: Kabeam.Toy.hang(data)
+    end
+    """)
+
+    File.write!(Path.join(dir, "input"), "xabc")
+    assert {nil, out} = mix(dir, "fuzz.tmin", ["toy", "input", "--timeout", "30"])
+    assert out =~ "saved: "
+    assert out =~ ~r/not fully minimized: .*lock exists/
+  end
+
   test "fuzz.coverage lists what the corpus misses", %{tmp_dir: dir} do
     seed(dir, "a", "FU")
     assert {nil, out} = mix(dir, "fuzz.coverage", ["toy"])

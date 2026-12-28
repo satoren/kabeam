@@ -100,7 +100,7 @@ defmodule Kabeam.MemoryGuard do
   # The only trace of a plain `spawn`.
   defp parent(pid) do
     case Process.info(pid, :parent) do
-      {:parent, parent} when is_pid(parent) -> [parent]
+      {:parent, parent} -> pids([parent])
       _ -> []
     end
   rescue
@@ -111,7 +111,8 @@ defmodule Kabeam.MemoryGuard do
   defp pids(list) when is_list(list) do
     for entry <- list,
         pid = if(is_atom(entry), do: Process.whereis(entry), else: entry),
-        is_pid(pid),
+        # Nothing can be asked about one on another node.
+        is_pid(pid) and node(pid) == node(),
         do: pid
   end
 

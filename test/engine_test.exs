@@ -436,7 +436,8 @@ defmodule Kabeam.EngineTest do
       input = String.duplicate("x", 150)
       opts = [modules: [Toy], process_patience: 200]
       before = :erlang.system_info(:process_count)
-      assert {_, {:crash, :error, _, _}, nil} = Engine.minimize(LeakAndCrash, input, opts)
+      assert {_, {:crash, :error, _, _}, nil, note} = Engine.minimize(LeakAndCrash, input, opts)
+      assert note =~ "too many processes"
       assert :erlang.system_info(:process_count) - before < 15_000
     end
   end

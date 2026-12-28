@@ -61,6 +61,24 @@ defmodule Kabeam.MemoryGuardTest do
     end)
   end
 
+  test "a caller on another node is not a problem" do
+    # A pid of a@b, which is not connected.
+    remote = :erlang.binary_to_term(<<131, 88, 119, 3, "a@b", 1::32, 0::32, 1::32>>)
+    guard = Kabeam.MemoryGuard.start(20_000)
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", [remote])
+        list = Enum.to_list(1..500_000)
+        Process.sleep(2_000)
+        length(list)
+      end)
+
+    assert_receive {:DOWN, ^ref, _, ^pid, :killed}, 1_500
+    assert Process.alive?(guard.pid)
+    Kabeam.MemoryGuard.stop(guard)
+  end
+
   test "0 is no limit" do
     assert [:ok] = run(InTask, ["a"], memory: 0, timeout: 5_000)
   end

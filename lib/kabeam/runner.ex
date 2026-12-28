@@ -54,34 +54,39 @@ defmodule Kabeam.Runner do
   @doc "The exception modules that the target expects."
   def allowed(target), do: Keyword.get(target.__kabeam__(), :allow, [])
 
-  @doc "What the target's `describe/1` says about `data`, as text, or nil if it has none."
+  @doc """
+  What the target's `describe/1` says about `data`: `{:ok, text}`, or `{:failed, text}` with
+  the reason. Use `Kabeam.Setup.describe/3`, which starts what it may need.
+  """
   def describe(target, data, opts) do
-    if function_exported?(target, :describe, 1) do
-      {pid, ref} = start(fn -> describe(target, data) end, opts)
+    {pid, ref} = start(fn -> describe(target, data) end, opts)
 
-      receive do
-        {:DOWN, ^ref, :process, ^pid, {@tag, text}} -> text
-        {:DOWN, ^ref, :process, ^pid, reason} -> "(describe/1 failed: #{inspect(reason)})"
-      after
-        Keyword.get(opts, :timeout, 1_000) ->
-          Process.exit(pid, :kill)
-          receive do: ({:DOWN, ^ref, :process, ^pid, _} -> "(describe/1 timed out)")
-      end
+    receive do
+      {:DOWN, ^ref, :process, ^pid, {@tag, result}} ->
+        result
+
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        {:failed, "(describe/1 failed: #{inspect(reason)})"}
+    after
+      Keyword.get(opts, :timeout, 1_000) ->
+        Process.exit(pid, :kill)
+        receive do: ({:DOWN, ^ref, :process, ^pid, _} -> {:failed, "(describe/1 timed out)"})
     end
   end
 
   # It must not end the fuzzer, whatever the input is.
   defp describe(target, data) do
     case target.describe(data) do
-      text when is_binary(text) -> printable(text, <<>>)
-      term -> inspect(term, pretty: true, limit: :infinity, printable_limit: :infinity)
+      text when is_binary(text) ->
+        {:ok, printable(text, <<>>)}
+
+      term ->
+        {:ok, inspect(term, pretty: true, limit: :infinity, printable_limit: :infinity)}
     end
   catch
     kind, reason ->
-      printable(
-        "(describe/1 failed: #{Exception.format_banner(kind, reason, __STACKTRACE__)})",
-        <<>>
-      )
+      text = "(describe/1 failed: #{Exception.format_banner(kind, reason, __STACKTRACE__)})"
+      {:failed, printable(text, <<>>)}
   end
 
   defp start(fun, opts) do

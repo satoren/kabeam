@@ -11,6 +11,10 @@ defmodule Kabeam.Setup do
 
   alias Kabeam.{MemoryGuard, Runner}
 
+  # How long processes have to end by themselves, in milliseconds. As long as a supervisor
+  # gives its children.
+  @patience 5_000
+
   defstruct [:target, :allow, :after_setup, :guard, :pid, :ref, links: []]
 
   @doc """
@@ -42,20 +46,24 @@ defmodule Kabeam.Setup do
     state = started()
     result = Runner.run(target, data, [allow: state.allow] ++ opts)
 
-    # Without a server there is nothing that may be busy, and `setup/0` can be slow.
-    if is_pid(state.pid) and state.links != [] and unfinished?(result) do
-      kill(state)
-      put(%{state | pid: nil})
-      result
-    else
-      check_exit(state, result)
+    case settle(state, unfinished?(result)) do
+      {:down, reason} when result == :ok -> Runner.exited(reason, state.allow)
+      _ -> result
     end
   end
 
-  @doc "Like `Kabeam.Runner.describe/3`, with what `setup/0` starts, also after a crash or a hang."
+  @doc """
+  What the target's `describe/1` says about `data`, or why it failed, as text. nil if it has
+  none. It can use what `setup/0` starts, also after a crash or a hang.
+  """
   def describe(target, data, opts) do
     if function_exported?(target, :describe, 1) do
-      with :ok <- ready(), do: Runner.describe(target, data, opts)
+      with :ok <- ready() do
+        {status, text} = Runner.describe(target, data, opts)
+        # It may do the same to a server as the input that it describes.
+        settle(Process.get(__MODULE__), status == :failed)
+        text
+      end
     end
   end
 
@@ -89,19 +97,31 @@ defmodule Kabeam.Setup do
     if state.pid, do: state, else: put(restart(state))
   end
 
-  defp check_exit(state, result) do
-    case exit_reason(state) do
-      nil ->
-        result
-
-      {:down, reason} ->
-        unless timeout?(reason), do: await_exit(state.links)
-        # One that is busy does not notice that the others are gone.
-        kill(state)
-        # Started again by the next run, after the caller has collected the coverage.
-        put(%{state | pid: nil})
-        if result == :ok, do: Runner.exited(reason, state.allow), else: result
+  # Must follow everything that may use a server, so that the next one finds it in order:
+  # one that has crashed or `busy?` is gone when this returns. It is started again only
+  # when it is needed, after the caller has collected the coverage.
+  # Returns `:ok`, or `{:down, reason}` if something that `setup/0` started has crashed.
+  defp settle(state, busy?) do
+    # Without a server there is nothing that may be busy, and `setup/0` can be slow.
+    if is_pid(state.pid) and state.links != [] and busy? do
+      finish(state, 0)
+      :ok
+    else
+      with {:down, reason} <- exit_reason(state) do
+        finish(state, if(timeout?(reason), do: 0, else: @patience))
+        {:down, reason}
+      end
     end
+  end
+
+  # Afterwards nothing is left of what `setup/0` has started, so it can run again.
+  defp finish(%{pid: host, ref: ref, links: links} = state, patience) do
+    if ref, do: Process.demonitor(ref, [:flush])
+    if patience > 0, do: await_exit([host | links] ++ descendants(host), patience)
+    # A process that hangs does not react to anything else.
+    kill_all([host | links])
+    kill_descendants(host)
+    put(%{state | pid: nil, ref: nil, links: []})
   end
 
   # Whether a server may still be working on the input.
@@ -148,11 +168,12 @@ defmodule Kabeam.Setup do
       {^tag, :ready, links} ->
         %{state | pid: pid, ref: ref, links: links}
 
-      {^tag, :failed, kind, reason, stack} ->
-        Process.demonitor(ref, [:flush])
+      {^tag, :failed, kind, reason, stack, links} ->
+        finish(%{state | pid: pid, ref: ref, links: links}, @patience)
         :erlang.raise(kind, reason, stack)
 
       {:DOWN, ^ref, :process, ^pid, reason} ->
+        finish(%{state | pid: pid, links: []}, @patience)
         raise "setup/0 of #{inspect(target)} failed: #{Exception.format_exit(reason)}"
     end
   end
@@ -164,15 +185,19 @@ defmodule Kabeam.Setup do
       target.setup()
     catch
       kind, reason ->
-        send(parent, {tag, :failed, kind, reason, __STACKTRACE__})
+        send(parent, {tag, :failed, kind, reason, __STACKTRACE__, links()})
         # Also ends what it has started so far.
         exit(:shutdown)
     else
       _ ->
-        {:links, links} = Process.info(self(), :links)
-        send(parent, {tag, :ready, Enum.filter(links, &is_pid/1)})
+        send(parent, {tag, :ready, links()})
         wait(parent_ref)
     end
+  end
+
+  defp links do
+    {:links, links} = Process.info(self(), :links)
+    Enum.filter(links, &is_pid/1)
   end
 
   defp wait(parent_ref) do
@@ -183,7 +208,7 @@ defmodule Kabeam.Setup do
     end
   end
 
-  defp exit_reason(%{pid: :none}), do: nil
+  defp exit_reason(%{pid: :none}), do: :ok
 
   defp exit_reason(%{ref: ref, links: links} = state) do
     # A dead link takes the host down too, but its exit signal may still be on the way.
@@ -195,31 +220,22 @@ defmodule Kabeam.Setup do
       if(alive == links, do: 0, else: 100) ->
         # It ended normally, or the host traps exits.
         if alive != links, do: put(%{state | links: alive})
-        nil
+        :ok
     end
   end
 
-  defp stop(%{pid: pid, ref: ref, links: links}) when is_pid(pid) do
+  defp stop(%{pid: pid} = state) when is_pid(pid) do
     send(pid, {__MODULE__, :stop})
-
-    receive do
-      {:DOWN, ^ref, :process, ^pid, _} -> await_exit(links)
-    end
+    finish(state, @patience)
+    Process.delete(__MODULE__)
   end
 
   defp stop(_state), do: :ok
 
-  # A process that hangs does not react to anything else.
-  defp kill(%{pid: pid, ref: ref, links: links}) do
-    Process.demonitor(ref, [:flush])
-    kill_all([pid | links])
-    kill_descendants(pid)
-  end
-
   # A process below a supervisor is not linked to the host, and survives the supervisor if
   # it traps exits. Supervisors may start others until they are gone, so look again.
   defp kill_descendants(host) do
-    case Enum.filter(Process.list(), &descendant?(&1, host)) do
+    case descendants(host) do
       [] ->
         :ok
 
@@ -228,6 +244,8 @@ defmodule Kabeam.Setup do
         kill_descendants(host)
     end
   end
+
+  defp descendants(host), do: Enum.filter(Process.list(), &descendant?(&1, host))
 
   # OTP processes know who started them, and who started those.
   defp descendant?(pid, host) do
@@ -239,16 +257,19 @@ defmodule Kabeam.Setup do
 
   defp kill_all(pids) do
     Enum.each(pids, &Process.exit(&1, :kill))
-    await_exit(pids)
+    await_exit(pids, @patience)
   end
 
   # Names must be free again before `setup/0` can start the same servers.
-  defp await_exit(pids) do
+  defp await_exit(pids, patience) do
+    deadline = System.monotonic_time(:millisecond) + patience
+
     for ref <- Enum.map(pids, &Process.monitor/1) do
       receive do
         {:DOWN, ^ref, :process, _, _} -> :ok
       after
-        1_000 -> Process.demonitor(ref, [:flush])
+        max(deadline - System.monotonic_time(:millisecond), 0) ->
+          Process.demonitor(ref, [:flush])
       end
     end
 

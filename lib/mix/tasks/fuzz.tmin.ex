@@ -24,8 +24,9 @@ defmodule Mix.Tasks.Fuzz.Tmin do
           :ok ->
             Mix.raise("#{input} does not fail")
 
-          {smaller, crash, path} ->
+          {smaller, crash, path, note} ->
             report(data, smaller, crash, path)
+            if note, do: Mix.shell().info(note)
             # Last, as `setup/0` runs once more, and may be slow.
             description = Kabeam.Setup.describe_alone(target, smaller, opts)
             if description, do: Mix.shell().info(description)

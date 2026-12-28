@@ -39,6 +39,12 @@ defmodule Kabeam.Shrink do
     {data, crash, reason}
   end
 
+  @doc "The reason as text, or nil."
+  def explain(nil), do: nil
+  def explain(:time), do: "not fully minimized: out of time"
+  def explain(:leak), do: "not fully minimized: the target leaves too many processes behind"
+  def explain({:setup, message}), do: "not fully minimized: #{message}"
+
   defp chunks(best, chunk, retry, stop) do
     case pass(best, 0, chunk, retry, stop) do
       {best, reason} when reason != nil -> {best, reason}

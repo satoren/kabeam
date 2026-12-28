@@ -155,7 +155,10 @@ defmodule Kabeam.Engine do
     end)
   end
 
-  @doc "Shrinks a failing input. Returns `:ok` if it does not fail, or `{data, crash, path}`."
+  @doc """
+  Shrinks a failing input. Returns `:ok` if it does not fail, or `{data, crash, path, note}`.
+  The note says why it is not fully minimized, or is nil.
+  """
   def minimize(target, data, opts) do
     instrumented(target, opts, fn coverage ->
       opts = [coverage: coverage, processes: Leak.count()] ++ opts
@@ -165,8 +168,9 @@ defmodule Kabeam.Engine do
           :ok
 
         crash ->
-          {data, crash, _} = Shrink.run(target, data, crash, opts, :infinity)
-          {data, crash, Files.write(opts[:artifact_dir], "#{elem(crash, 1)}-", data)}
+          {data, crash, stopped} = Shrink.run(target, data, crash, opts, :infinity)
+          path = Files.write(opts[:artifact_dir], "#{elem(crash, 1)}-", data)
+          {data, crash, path, Shrink.explain(stopped)}
       end
     end)
   end
@@ -412,7 +416,7 @@ defmodule Kabeam.Engine do
 
       case stopped do
         :time -> log(state, hint(state, signature))
-        {:setup, message} -> log(state, "not fully minimized: #{message}\n")
+        {:setup, _} -> log(state, Shrink.explain(stopped) <> "\n")
         # A leak is reported as a finding of its own.
         _ -> :ok
       end
