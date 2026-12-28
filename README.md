@@ -28,7 +28,7 @@ defmodule Fuzz.Parser do
 end
 ```
 
-Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again.
+Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again. After an input that hangs, such a server is killed and started again, too.
 
 ### Files
 
@@ -104,20 +104,24 @@ jobs:
           otp-version: "29"
       - run: mix deps.get
       # Go on from the inputs of the last run.
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-
       - run: mix fuzz.run --all --max-time 300 --jobs 4
+      # Also after a finding, or the next run would start from the same inputs again.
+      - uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
 ```
-
-The cache is only saved by a run without findings.
 
 ### Erlang
 
@@ -168,7 +172,7 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 ## How it works
 
 1. It reads the Erlang abstract code from the debug info of each BEAM file, inserts a counter at the start of every clause, and replaces the module in memory.
-2. String and integer literals in the code serve as a dictionary.
+2. String and integer literals in the code, and atoms that it matches or compares with, serve as a dictionary.
 3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated. Parts that they do not need for that, or for the other branches that they reach, are left out first. Fast and small ones are mutated more often.
 4. It records what the code compares, such as with `==`, `<`, `String.starts_with?/2` or `Map.get/2`, and in patterns and guards. Where one side is found in the input, it is replaced by the other. This gets past checksums and other values that are only known at runtime.
 5. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
@@ -186,6 +190,7 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 - An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
 - Before OTP 27, the memory limit does not count large binaries, which live outside the heap.
 - A crash in another process started by the target is only detected if that process is linked.
+- After a hang, only what is linked to `setup/0` is started again. An application that it started may still be busy, and let other inputs hang as well.
 - One input is not enough to reproduce an atom leak, so replaying it prints `OK`.
 
 ## Development

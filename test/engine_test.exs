@@ -2,7 +2,7 @@ defmodule Kabeam.EngineTest do
   # Instrumentation and counters are global to the VM.
   use ExUnit.Case, async: false
 
-  alias Kabeam.{Engine, Many, Toy}
+  alias Kabeam.{Engine, Many, Toy, ToyChain}
 
   defmodule Nested do
     use Kabeam.Target
@@ -59,7 +59,7 @@ defmodule Kabeam.EngineTest do
 
     def fuzz(data) do
       if Kabeam.Compare.tracing?(), do: :counters.add(:persistent_term.get(__MODULE__), 1, 1)
-      Toy.chain(0, data)
+      ToyChain.chain(0, data)
     end
   end
 
@@ -199,6 +199,29 @@ defmodule Kabeam.EngineTest do
     def fuzz(data), do: Toy.nested(data)
   end
 
+  defmodule WithBusyServer do
+    use Kabeam.Target
+    def setup, do: Kabeam.BusyServer.start_link()
+    def fuzz(data), do: Kabeam.BusyServer.handle(data)
+  end
+
+  defmodule WithSupervisor do
+    use Kabeam.Target
+    def setup, do: Kabeam.BusyServer.start_supervised()
+    def fuzz(data), do: Kabeam.BusyServer.handle(data)
+  end
+
+  defmodule WithCallTimeout do
+    use Kabeam.Target
+    def setup, do: Kabeam.BusyServer.start_link()
+    def fuzz(data), do: Kabeam.BusyServer.handle(data, 50)
+  end
+
+  defmodule ExistingAtom do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.existing_atom(data)
+  end
+
   defmodule BadSetup do
     use Kabeam.Target
     def setup, do: raise("no database")
@@ -247,6 +270,16 @@ defmodule Kabeam.EngineTest do
 
   test "literals in the code are used as a dictionary" do
     assert %{findings: [%{input: "%MAGIC-HEADER%"}]} = fuzz(Magic)
+  end
+
+  test "atoms that the code matches or compares with are in the dictionary" do
+    dict = Kabeam.Coverage.instrument([Toy]).dict
+    for name <- ~w(compared listed member matched), do: assert("kabeam_#{name}" in dict)
+    refute "kabeam_returned" in dict
+    refute "Elixir.ArgumentError" in dict
+    refute "ok" in dict
+
+    assert %{findings: [%{input: "kabeam_matched"}]} = fuzz(ExistingAtom)
   end
 
   test "hangs are reported" do
@@ -487,6 +520,24 @@ defmodule Kabeam.EngineTest do
       assert message =~ "stopped later"
     end
 
+    test "a server that hangs does not let other inputs hang" do
+      for target <- [WithBusyServer, WithSupervisor, WithCallTimeout] do
+        results =
+          Kabeam.Setup.with_setup(target, fn -> :ok end, fn ->
+            for data <- ["a", "H", "a", "H", "a"],
+                do: Kabeam.Setup.run(target, data, timeout: 200)
+          end)
+
+        assert [:ok, {:crash, _, _, _}, :ok, {:crash, _, _, _}, :ok] = results
+        assert Process.whereis(Kabeam.BusyServer) == nil
+      end
+    end
+
+    test "a hang of a server is minimized to what causes it" do
+      assert %{findings: [%{kind: :timeout, input: "H"}]} =
+               fuzz(WithBusyServer, seeds: ["some H input"], timeout: 50)
+    end
+
     test "branches reached by setup are not credited to an input" do
       result = fuzz(SetupCoverage, seeds: ["FU"], runs: 2)
       assert "FU" in result.corpus
@@ -541,7 +592,7 @@ defmodule Kabeam.EngineTest do
     :persistent_term.put(Chain, :counters.new(1, []))
     seed = for n <- 1..200, into: "", do: <<:erlang.phash2(n, 4_294_967_296)::32>>
     # Enough to go on for the whole run.
-    assert %{execs: 2000, corpus: corpus} = fuzz(Chain, runs: 2000, seeds: [seed])
+    assert %{execs: 2000, corpus: corpus} = fuzz(Chain, modules: [ToyChain], runs: 2000, seeds: [seed])
     assert length(corpus) > 10
     traced = :counters.get(:persistent_term.get(Chain), 1)
     assert traced in 10..300

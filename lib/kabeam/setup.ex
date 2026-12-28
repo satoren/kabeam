@@ -5,6 +5,9 @@ defmodule Kabeam.Setup do
   # `setup/0` runs in a process of its own. A server it starts with `start_link`
   # is linked to that process, so when an input crashes the server, the fuzzer
   # survives, can report the input, and calls `setup/0` again for the next one.
+  #
+  # The same happens after a hang. The server may still be busy with that input, and
+  # would let every other one hang as well, also while the finding is minimized.
 
   alias Kabeam.Runner
 
@@ -25,12 +28,25 @@ defmodule Kabeam.Setup do
     end
   end
 
-  @doc "Like `Kabeam.Runner.run/3`, and also detects a crash of what `setup/0` started."
+  @doc """
+  Like `Kabeam.Runner.run/3`, and also detects a crash of what `setup/0` started.
+  After a hang, that is killed and started again by the next run.
+  """
   def run(target, data, opts) do
     state = Process.get(__MODULE__)
     state = if state.pid, do: state, else: put(start(state))
     result = Runner.run(target, data, [allow: state.allow] ++ opts)
 
+    if is_pid(state.pid) and unfinished?(result) do
+      kill(state)
+      put(%{state | pid: nil})
+      result
+    else
+      check_exit(state, result)
+    end
+  end
+
+  defp check_exit(state, result) do
     case exit_reason(state) do
       nil ->
         result
@@ -42,6 +58,12 @@ defmodule Kabeam.Setup do
         if result == :ok, do: Runner.exited(reason, state.allow), else: result
     end
   end
+
+  # Whether a server may still be working on the input.
+  defp unfinished?({:crash, kind, _, _}) when kind in [:timeout, :killed], do: true
+  # `GenServer.call/3` has a timeout of its own.
+  defp unfinished?({:crash, :exit, {:timeout, {_, _, _}}, _}), do: true
+  defp unfinished?(_result), do: false
 
   defp put(state) do
     Process.put(__MODULE__, state)
@@ -124,6 +146,39 @@ defmodule Kabeam.Setup do
   end
 
   defp stop(_state), do: :ok
+
+  # A process that hangs does not react to anything else.
+  defp kill(%{pid: pid, ref: ref, links: links}) do
+    Process.demonitor(ref, [:flush])
+    kill_all([pid | links])
+    kill_descendants(pid)
+  end
+
+  # A process below a supervisor is not linked to the host, and survives the supervisor if
+  # it traps exits. Supervisors may start others until they are gone, so look again.
+  defp kill_descendants(host) do
+    case Enum.filter(Process.list(), &descendant?(&1, host)) do
+      [] ->
+        :ok
+
+      pids ->
+        kill_all(pids)
+        kill_descendants(host)
+    end
+  end
+
+  # OTP processes know who started them, and who started those.
+  defp descendant?(pid, host) do
+    with {:dictionary, dictionary} <- Process.info(pid, :dictionary),
+         {_, [_ | _] = ancestors} <- List.keyfind(dictionary, :"$ancestors", 0),
+         do: host in ancestors,
+         else: (_ -> false)
+  end
+
+  defp kill_all(pids) do
+    Enum.each(pids, &Process.exit(&1, :kill))
+    await_exit(pids)
+  end
 
   # Names must be free again before `setup/0` can start the same servers.
   defp await_exit(pids) do
