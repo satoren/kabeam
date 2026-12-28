@@ -13,15 +13,24 @@ defmodule Kabeam.Coverage do
 
   alias Kabeam.{Compare, Patterns}
 
-  @key {__MODULE__, :counters}
+  # An atom, as looking up a tuple takes twice as long.
+  @key __MODULE__
 
-  # Slot 0 of every block of this many slots says whether the block was touched,
-  # so that collecting after a run does not have to read every counter.
-  @block 64
+  # All in one array, as looking up another one takes time. The first slot has the number of
+  # branches that a run has reached so far. The even slots count the hits of each branch, and
+  # the odd ones after the first list the ids of the reached branches. So collecting after a
+  # run does not have to look at the others.
+  @reached 1
+
+  # A process that is killed, or that outlives its run, may count a branch and not list it.
+  # It would never be listed again, so look at all counters once in this many runs.
+  @sweep 1024
 
   @comparisons [:==, :"/=", :"=:=", :"=/=", :<, :>, :"=<", :>=]
 
-  defstruct [:counters, :seen, :size, :blocks, :sites, dict: [], skipped: []]
+  defstruct [:counters, :runs, :seen, :size, :sites, dict: [], skipped: []]
+
+  @compile {:inline, slot: 1, bucket: 1, listed: 2}
 
   @doc "Instruments and loads `modules`."
   def instrument(modules) do
@@ -43,8 +52,7 @@ defmodule Kabeam.Coverage do
     end
 
     # The counters must exist before any instrumented code can run.
-    blocks = div(size - 1, @block - 1) + 1
-    counters = :counters.new(blocks * @block, [:atomics])
+    counters = :atomics.new(2 * size + 1, signed: false)
     :persistent_term.put(@key, counters)
     Compare.init()
 
@@ -55,9 +63,9 @@ defmodule Kabeam.Coverage do
 
     %__MODULE__{
       counters: counters,
-      seen: :atomics.new(blocks * @block, signed: false),
+      runs: :counters.new(1, []),
+      seen: :atomics.new(size, signed: false),
       size: size,
-      blocks: blocks,
       sites: Enum.reverse(sites),
       dict: Enum.uniq(dict),
       skipped: skipped
@@ -68,73 +76,97 @@ defmodule Kabeam.Coverage do
   Folds the last run into the global map and clears the counters.
   Returns `{new_behaviour?, newly_reached_branches}`.
   """
-  def collect(%__MODULE__{counters: counters, seen: seen, blocks: blocks}) do
-    collect_blocks(counters, seen, blocks - 1, false, 0)
+  def collect(%__MODULE__{counters: counters, runs: runs, seen: seen, size: size}) do
+    reached = :atomics.exchange(counters, @reached, 0)
+    :counters.add(runs, 1, 1)
+
+    if rem(:counters.get(runs, 1), @sweep) == 0,
+      do: collect_all(counters, seen, size, false, 0),
+      else: collect_reached(counters, seen, min(reached, size), false, 0)
   end
 
-  defp collect_blocks(_counters, _seen, -1, new?, edges), do: {new?, edges}
+  defp collect_all(_counters, _seen, 0, new?, edges), do: {new?, edges}
 
-  defp collect_blocks(counters, seen, block, new?, edges) do
-    flag = block * @block + 1
-
-    if :counters.get(counters, flag) == 0 do
-      collect_blocks(counters, seen, block - 1, new?, edges)
-    else
-      # Clear the flag first: a stray process may still be counting.
-      :counters.put(counters, flag, 0)
-      {new?, edges} = collect(counters, seen, flag + @block - 1, flag, new?, edges)
-      collect_blocks(counters, seen, block - 1, new?, edges)
-    end
+  defp collect_all(counters, seen, id, new?, edges) do
+    {new?, edges} = collect(counters, seen, id, new?, edges)
+    collect_all(counters, seen, id - 1, new?, edges)
   end
 
-  defp collect(_counters, _seen, flag, flag, new?, edges), do: {new?, edges}
+  defp collect_reached(_counters, _seen, 0, new?, edges), do: {new?, edges}
 
-  defp collect(counters, seen, i, flag, new?, edges) do
-    case :counters.get(counters, i) do
+  defp collect_reached(counters, seen, index, new?, edges) do
+    {new?, edges} = collect(counters, seen, listed(counters, index), new?, edges)
+    collect_reached(counters, seen, index - 1, new?, edges)
+  end
+
+  # 0 if a process has only just counted it.
+  defp listed(counters, index), do: :atomics.exchange(counters, 2 * index + 1, 0)
+
+  defp collect(_counters, _seen, 0, new?, edges), do: {new?, edges}
+
+  defp collect(counters, seen, id, new?, edges) do
+    case :atomics.exchange(counters, slot(id), 0) do
       0 ->
-        collect(counters, seen, i - 1, flag, new?, edges)
+        {new?, edges}
 
       hits ->
-        :counters.put(counters, i, 0)
         bit = bucket(hits)
-        old = :atomics.get(seen, i)
+        old = :atomics.get(seen, id)
 
         cond do
           (old &&& bit) != 0 ->
-            collect(counters, seen, i - 1, flag, new?, edges)
+            {new?, edges}
 
           old == 0 ->
-            :atomics.put(seen, i, bit)
-            collect(counters, seen, i - 1, flag, true, edges + 1)
+            :atomics.put(seen, id, bit)
+            {true, edges + 1}
 
           true ->
-            :atomics.put(seen, i, old ||| bit)
-            collect(counters, seen, i - 1, flag, true, edges)
+            :atomics.put(seen, id, old ||| bit)
+            {true, edges}
         end
     end
   end
 
+  # Called by the instrumented code for the first hit of a branch in a run. It may only
+  # call modules that cannot be instrumented themselves.
+  @doc false
+  def reached(id) do
+    counters = :persistent_term.get(@key)
+    :atomics.put(counters, 2 * :atomics.add_get(counters, @reached, 1) + 1, id)
+  catch
+    # More than there are, as another process is collecting them right now.
+    :error, _ -> :ok
+  end
+
   @doc "Clears the counters without recording anything."
-  def clear(%__MODULE__{counters: counters, blocks: blocks}) do
-    Enum.each(1..(blocks * @block), &:counters.put(counters, &1, 0))
+  def clear(%__MODULE__{counters: counters, size: size}) do
+    clear(counters, min(:atomics.exchange(counters, @reached, 0), size))
+  end
+
+  defp clear(_counters, 0), do: :ok
+
+  defp clear(counters, index) do
+    id = listed(counters, index)
+    if id != 0, do: :atomics.put(counters, slot(id), 0)
+    clear(counters, index - 1)
   end
 
   @doc "The functions, as `{module, function, arity}`, that have run since the counters were cleared."
   def active(%__MODULE__{counters: counters, sites: sites}) do
     for {{module, name, arity, _}, id} <- Enum.with_index(sites, 1),
-        :counters.get(counters, slot(id)) != 0,
+        :atomics.get(counters, slot(id)) != 0,
         uniq: true,
         do: {module, name, arity}
   end
 
   @doc "Every branch as `{{module, function, arity, line}, reached?}`."
   def branches(%__MODULE__{seen: seen, sites: sites}) do
-    for {site, id} <- Enum.with_index(sites, 1), do: {site, :atomics.get(seen, slot(id)) != 0}
+    for {site, id} <- Enum.with_index(sites, 1), do: {site, :atomics.get(seen, id) != 0}
   end
 
-  # Branch ids count from 1. Slots do too, and skip the flags.
-  defp slot(id), do: id + div(id - 1, @block - 1) + 1
-  defp flag(id), do: div(id - 1, @block - 1) * @block + 1
+  # Branch ids count from 1.
+  defp slot(id), do: 2 * id
 
   # AFL-style hit count buckets, so loops running "much longer" count as new.
   defp bucket(1), do: 1
@@ -256,15 +288,7 @@ defmodule Kabeam.Coverage do
   defp form(form, acc, _context), do: {[form], acc}
 
   # Only when tracing, as passing on the arguments costs time.
-  defp tracing(call) do
-    anno = Patterns.anno()
-
-    {:case, anno, Patterns.call(Compare, :tracing?, []),
-     [
-       {:clause, anno, [{:atom, anno, true}], [], [call]},
-       {:clause, anno, [{:atom, anno, false}], [], [{:atom, anno, :ok}]}
-     ]}
-  end
+  defp tracing(call), do: Patterns.when_tracing([call])
 
   defp probe(_clauses, _args, acc, %{patterns?: false}), do: {[], acc}
 
@@ -451,16 +475,21 @@ defmodule Kabeam.Coverage do
     {{:block, anno, matches ++ [log, {:call, anno, callee, vars}]}, acc}
   end
 
-  # :counters.add(:persistent_term.get(@key), slot, 1), and the same for the block's flag
+  # if :atomics.add_get(:persistent_term.get(@key), slot, 1) == 1, do: reached(id)
   defp bump(id) do
     anno = Patterns.anno()
-    ref = Patterns.call(:persistent_term, :get, [:erl_parse.abstract(@key)], anno)
+    ref = Patterns.call(:persistent_term, :get, [{:atom, anno, @key}], anno)
+    hits = Patterns.call(:atomics, :add_get, [ref, integer(slot(id)), integer(1)], anno)
 
-    for {function, index} <- [add: slot(id), put: flag(id)] do
-      args = [ref, {:integer, anno, index}, {:integer, anno, 1}]
-      Patterns.call(:counters, function, args, anno)
-    end
+    clauses = [
+      {:clause, anno, [integer(1)], [], [Patterns.call(__MODULE__, :reached, [integer(id)])]},
+      {:clause, anno, [{:var, anno, :_}], [], [{:atom, anno, :ok}]}
+    ]
+
+    [{:case, anno, hits, clauses}]
   end
+
+  defp integer(n), do: {:integer, Patterns.anno(), n}
 
   ## Dictionary: literals in the code are good guesses for magic values.
 

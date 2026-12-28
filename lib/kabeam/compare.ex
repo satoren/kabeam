@@ -10,7 +10,10 @@ defmodule Kabeam.Compare do
   # Everything up to `trace/1` runs inside instrumented code. It may only call modules
   # that cannot be instrumented themselves (Enum can), or it would record itself forever.
 
-  @key {__MODULE__, :tracing}
+  # Whether to record. This is asked all the time, and nothing else is as fast: an atom is
+  # looked up faster than a tuple, and replacing a boolean does not make other processes
+  # collect garbage. `Kabeam.Patterns` has this key, too.
+  @key __MODULE__
 
   # Pairs recorded per comparison in the code, so that a loop does not crowd out the others.
   @pairs_per_site 32
@@ -30,8 +33,7 @@ defmodule Kabeam.Compare do
 
   @doc "Must be called before instrumented code runs. The caller then owns the records."
   def init do
-    if :persistent_term.get(@key, nil) == nil,
-      do: :persistent_term.put(@key, :atomics.new(1, []))
+    :persistent_term.put(@key, false)
 
     if :ets.whereis(__MODULE__) == :undefined,
       do: :ets.new(__MODULE__, [:named_table, :public, :set])
@@ -105,7 +107,7 @@ defmodule Kabeam.Compare do
   end
 
   @doc false
-  def tracing?, do: :atomics.get(:persistent_term.get(@key), 1) == 1
+  def tracing?, do: :persistent_term.get(@key)
 
   # A process that outlives its run may still get here when the table is gone.
   defp record(kind, site, left, right) do
@@ -197,15 +199,14 @@ defmodule Kabeam.Compare do
   as `{:equal | :order, left, right}`. Both sides are integers, or both are binaries.
   """
   def trace(fun) do
-    flag = :persistent_term.get(@key)
     :ets.delete_all_objects(__MODULE__)
-    :atomics.put(flag, 1, 1)
+    :persistent_term.put(@key, true)
 
     result =
       try do
         fun.()
       after
-        :atomics.put(flag, 1, 0)
+        :persistent_term.put(@key, false)
       end
 
     pairs = for [pair] <- :ets.match(__MODULE__, {{:_, :"$1"}}), do: pair

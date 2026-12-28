@@ -41,7 +41,7 @@ defmodule Kabeam.Patterns do
 
     if probes == [],
       do: {[], number},
-      else: {[when_tracing(site(module, number), probes)], number + 1}
+      else: {[when_probing(site(module, number), probes)], number + 1}
   end
 
   @doc "The names of the variables in `form`."
@@ -113,7 +113,14 @@ defmodule Kabeam.Patterns do
     {:try, anno(), [expression], [], [handler], []}
   end
 
-  defp when_tracing(site, expressions) do
+  defp when_probing(site, expressions),
+    do: when_tracing([when_true(call(Compare, :probe?, [site]), expressions)])
+
+  @doc "Evaluates `expressions` only while `Kabeam.Compare` records. This is in a lot of places."
+  def when_tracing(expressions),
+    do: when_true(call(:persistent_term, :get, [{:atom, anno(), Compare}]), expressions)
+
+  defp when_true(condition, expressions) do
     ok = {:atom, anno(), :ok}
 
     clauses = [
@@ -121,7 +128,7 @@ defmodule Kabeam.Patterns do
       {:clause, anno(), [{:atom, anno(), false}], [], [ok]}
     ]
 
-    {:case, anno(), call(Compare, :probe?, [site]), clauses}
+    {:case, anno(), condition, clauses}
   end
 
   defp any, do: {:var, anno(), :_}

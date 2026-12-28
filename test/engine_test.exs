@@ -488,6 +488,26 @@ defmodule Kabeam.EngineTest do
     end
   end
 
+  test "a branch that was counted but not listed is not lost" do
+    coverage = Kabeam.Coverage.instrument([Toy])
+    Toy.magic("no")
+    assert {true, edges} = Kabeam.Coverage.collect(coverage)
+    assert edges > 0
+    Toy.magic("no")
+    assert {false, 0} = Kabeam.Coverage.collect(coverage)
+
+    # As if the process had been killed right after the counting.
+    Toy.strict("no")
+    :atomics.put(coverage.counters, 1, 0)
+    assert {false, 0} = Kabeam.Coverage.collect(coverage)
+    Toy.strict("no")
+    assert {false, 0} = Kabeam.Coverage.collect(coverage)
+    assert Enum.any?(1..1024, fn _ -> Kabeam.Coverage.collect(coverage) != {false, 0} end)
+    Toy.strict("no")
+    Kabeam.Coverage.clear(coverage)
+    assert Kabeam.Coverage.active(coverage) == []
+  end
+
   test "compared values do not take the time of all other inputs" do
     :persistent_term.put(Chain, :counters.new(1, []))
     seed = for n <- 1..200, into: "", do: <<:erlang.phash2(n, 4_294_967_296)::32>>
