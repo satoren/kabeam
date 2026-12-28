@@ -22,7 +22,7 @@ defmodule Kabeam.Target do
       @impl true
       def describe(data), do: edits(data)
 
-  Options:
+  Options, which are evaluated when fuzzing starts, not for every input:
 
     * `:instrument` - modules whose branches guide the fuzzer.
       `{:app, name}` stands for every module of an application, such as a dependency:

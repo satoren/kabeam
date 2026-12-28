@@ -24,9 +24,12 @@ defmodule Kabeam.Runner do
 
   With the option `:coverage`, a `Kabeam.Coverage`, hangs are told apart more reliably.
   Its counters are then cleared by a hang.
+
+  With the option `:allow`, the result of `allowed/1`, the options of the target are
+  not evaluated again. They are arbitrary code, so that may be slow.
   """
   def run(target, data, opts) do
-    allow = Keyword.get(target.__kabeam__(), :allow, [])
+    allow = Keyword.get_lazy(opts, :allow, fn -> allowed(target) end)
     timeout = Keyword.get(opts, :timeout, 1_000)
     {pid, ref} = start(fn -> execute(target, data, allow) end, opts)
 
@@ -47,6 +50,9 @@ defmodule Kabeam.Runner do
         end
     end
   end
+
+  @doc "The exception modules that the target expects."
+  def allowed(target), do: Keyword.get(target.__kabeam__(), :allow, [])
 
   @doc "What the target's `describe/1` says about `data`, as text, or nil if it has none."
   def describe(target, data, opts) do
@@ -87,8 +93,7 @@ defmodule Kabeam.Runner do
   end
 
   @doc "The result for something linked to the target that ended with `reason`."
-  def exited(target, reason),
-    do: result(reason, Keyword.get(target.__kabeam__(), :allow, []))
+  def exited(reason, allow), do: result(reason, allow)
 
   # Returns stacks of the running target, and the instrumented functions that were
   # called in the meantime.

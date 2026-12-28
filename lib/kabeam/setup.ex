@@ -8,14 +8,15 @@ defmodule Kabeam.Setup do
 
   alias Kabeam.Runner
 
-  defstruct [:target, :after_setup, :pid, :ref, links: []]
+  defstruct [:target, :allow, :after_setup, :pid, :ref, links: []]
 
   @doc """
   Calls `setup/0`, if the target has it, then `fun`. Inside `fun`, use `run/3`
   instead of `Kabeam.Runner.run/3`. `after_setup` follows every call of `setup/0`.
   """
   def with_setup(target, after_setup, fun) do
-    put(start(%__MODULE__{target: target, after_setup: after_setup}))
+    allow = Runner.allowed(target)
+    put(start(%__MODULE__{target: target, allow: allow, after_setup: after_setup}))
 
     try do
       fun.()
@@ -28,7 +29,7 @@ defmodule Kabeam.Setup do
   def run(target, data, opts) do
     state = Process.get(__MODULE__)
     state = if state.pid, do: state, else: put(start(state))
-    result = Runner.run(target, data, opts)
+    result = Runner.run(target, data, [allow: state.allow] ++ opts)
 
     case exit_reason(state) do
       nil ->
@@ -38,7 +39,7 @@ defmodule Kabeam.Setup do
         await_exit(state.links)
         # Started again by the next run, after the caller has collected the coverage.
         put(%{state | pid: nil})
-        if result == :ok, do: Runner.exited(target, reason), else: result
+        if result == :ok, do: Runner.exited(reason, state.allow), else: result
     end
   end
 

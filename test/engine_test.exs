@@ -34,6 +34,16 @@ defmodule Kabeam.EngineTest do
     def fuzz(_data), do: raise("expected")
   end
 
+  defmodule Computed do
+    use Kabeam.Target, instrument: modules(), allow: [RuntimeError]
+    def fuzz(_data), do: raise("expected")
+
+    def modules do
+      send(Kabeam.EngineTest, :evaluated)
+      [Toy]
+    end
+  end
+
   defmodule Strict do
     use Kabeam.Target
     def fuzz(data), do: Toy.strict(data)
@@ -467,6 +477,13 @@ defmodule Kabeam.EngineTest do
     test "an error in setup is raised" do
       assert_raise RuntimeError, "no database", fn -> fuzz(BadSetup) end
     end
+  end
+
+  test "the options of a target are evaluated once, not for every input" do
+    Process.register(self(), __MODULE__)
+    assert %{findings: [], execs: 500} = fuzz(Computed, runs: 500)
+    assert_received :evaluated
+    refute_received :evaluated
   end
 
   describe "crashes in linked processes" do
