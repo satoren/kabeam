@@ -275,6 +275,14 @@ defmodule Kabeam.EngineTest do
     assert result.execs < 200_000
   end
 
+  @tag :tmp_dir
+  test "an atom leak that another process has reported still stops the run", %{tmp_dir: dir} do
+    assert {true, _} = Kabeam.Known.add(Kabeam.Known.new(dir), :atom_leak)
+    result = fuzz(Atoms, keep_going: true, runs: 200_000, known_dir: dir)
+    assert result.findings == []
+    assert result.execs < 200_000
+  end
+
   test "a fixed set of atoms is not a leak" do
     assert %{findings: [], execs: 30_000} = fuzz(FewAtoms, runs: 30_000)
   end

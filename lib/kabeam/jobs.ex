@@ -1,9 +1,10 @@
 defmodule Kabeam.Jobs do
   @moduledoc false
-  # Runs several `mix fuzz.run` in their own OS processes. They share findings
-  # only through the corpus directory, so neither the counters, the atom table
+  # Runs several `mix fuzz.run` in their own OS processes. They share inputs and the
+  # signatures of findings only through files, so neither the counters, the atom table
   # nor a crash of the whole VM in one worker affects the others.
 
+  # Set in workers, to the directory for `Kabeam.Known`.
   @env "KABEAM_WORKER"
 
   @doc """
@@ -15,13 +16,23 @@ defmodule Kabeam.Jobs do
   def run(list_of_args, keep_going?) do
     mix = System.find_executable("mix") || Mix.raise("--jobs needs `mix` in the PATH")
 
+    # Only for this run: a bug that comes back after a fix must be reported again.
+    dir = Path.join([Mix.Project.build_path(), "kabeam", "known-#{System.pid()}"])
+    File.rm_rf!(dir)
+    File.mkdir_p!(dir)
+
     ports =
       for {args, number} <- Enum.with_index(list_of_args, 1), into: %{} do
-        {open(mix, args), number}
+        {open(mix, args, dir), number}
       end
 
-    loop(ports, keep_going?, false)
+    failed? = loop(ports, keep_going?, false)
+    File.rm_rf!(dir)
+    failed?
   end
+
+  @doc "In a worker: the directory for the signatures of findings. Otherwise nil."
+  def known_dir, do: System.get_env(@env)
 
   @doc "In a worker: exits as soon as the parent says so or is gone."
   def watch_parent do
@@ -35,10 +46,10 @@ defmodule Kabeam.Jobs do
     :ok
   end
 
-  defp open(mix, args) do
+  defp open(mix, args, dir) do
     # Idle schedulers of one worker should not busy-wait on the cores of another.
     flags = String.trim("#{System.get_env("ERL_FLAGS")} +sbwt none")
-    env = [{@env, "1"}, {"MIX_ENV", to_string(Mix.env())}, {"ERL_FLAGS", flags}]
+    env = [{@env, dir}, {"MIX_ENV", to_string(Mix.env())}, {"ERL_FLAGS", flags}]
     env = for {key, value} <- env, do: {to_charlist(key), to_charlist(value)}
 
     Port.open(
