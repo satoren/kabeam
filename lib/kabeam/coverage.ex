@@ -5,15 +5,21 @@ defmodule Kabeam.Coverage do
   Reads each module's Erlang abstract code from its debug info, inserts a
   counter bump at the start of every clause (function, case, fn, try, ...),
   recompiles it in memory and loads it. Nothing on disk is changed.
+
+  Comparisons are changed too, so that `Kabeam.Compare` can record them.
   """
 
   import Bitwise
+
+  alias Kabeam.Compare
 
   @key {__MODULE__, :counters}
 
   # Slot 0 of every block of this many slots says whether the block was touched,
   # so that collecting after a run does not have to read every counter.
   @block 64
+
+  @comparisons [:==, :"/=", :"=:=", :"=/=", :<, :>, :"=<", :>=]
 
   defstruct [:counters, :seen, :size, :blocks, :sites, dict: [], skipped: []]
 
@@ -40,6 +46,7 @@ defmodule Kabeam.Coverage do
     blocks = div(size - 1, @block - 1) + 1
     counters = :counters.new(blocks * @block, [:atomics])
     :persistent_term.put(@key, counters)
+    Compare.init()
 
     for {module, path, binary} <- compiled do
       :code.purge(module)
@@ -147,7 +154,9 @@ defmodule Kabeam.Coverage do
          {:ok, backend, forms} <- abstract_code(module, path),
          :ok <- check_on_load(forms) do
       dict = tokens(forms)
-      {forms, {_, sites}} = Enum.map_reduce(forms, {id, []}, &instrument_form(&1, &2, module))
+
+      {forms, {_, sites, _}} =
+        Enum.map_reduce(forms, {id, [], 0}, &instrument_form(&1, &2, module))
 
       case :compile.noenv_forms(forms, compile_opts(backend)) do
         {:ok, ^module, binary} -> {:ok, path, binary, dict, sites}
@@ -201,12 +210,42 @@ defmodule Kabeam.Coverage do
 
   defp instrument_form(form, acc, _module), do: {form, acc}
 
-  # `acc` is `{last_id, sites}`, with the site of the last id first.
-  defp walk({:clause, anno, patterns, guards, body}, {id, sites}, {module, name, arity} = mfa) do
+  # `acc` is `{last_id, sites, comparisons}`, with the site of the last id first.
+  # Patterns and guards stay as they are: no function can be called there.
+  defp walk({:clause, anno, patterns, guards, body}, acc, {module, name, arity} = mfa) do
+    {id, sites, comparisons} = acc
     id = id + 1
     site = {module, name, arity, :erl_anno.line(anno)}
-    {body, acc} = walk(body, {id, [site | sites]}, mfa)
+    {body, acc} = walk(body, {id, [site | sites], comparisons}, mfa)
     {{:clause, anno, patterns, guards, bump(id) ++ body}, acc}
+  end
+
+  defp walk({comprehension, anno, body, qualifiers}, acc, mfa)
+       when comprehension in [:lc, :bc, :mc] and is_list(qualifiers) do
+    {body, acc} = walk(body, acc, mfa)
+    {qualifiers, acc} = Enum.map_reduce(qualifiers, acc, &walk_qualifier(&1, &2, mfa))
+    {{comprehension, anno, body, qualifiers}, acc}
+  end
+
+  defp walk({:op, anno, op, left, right}, acc, mfa) when op in @comparisons do
+    {[left, right], acc} = walk([left, right], acc, mfa)
+
+    if comparable?(left) and comparable?(right) do
+      {site, _, acc} = comparison(acc, mfa)
+      args = [{:atom, anno, op}, site, left, right]
+      {remote_call(anno, Compare, :compare, args), acc}
+    else
+      {{:op, anno, op, left, right}, acc}
+    end
+  end
+
+  defp walk({:call, anno, {:remote, _, {:atom, _, m}, {:atom, _, f}} = callee, args}, acc, mfa) do
+    {args, acc} = walk(args, acc, mfa)
+
+    case Compare.calls()[{m, f, length(args)}] do
+      nil -> {{:call, anno, callee, args}, acc}
+      positions -> log_call(anno, callee, args, positions, acc, mfa)
+    end
   end
 
   defp walk(tuple, acc, mfa) when is_tuple(tuple) do
@@ -221,6 +260,48 @@ defmodule Kabeam.Coverage do
   end
 
   defp walk(other, acc, _mfa), do: {other, acc}
+
+  @generators [:generate, :b_generate, :m_generate, :zip] ++
+                [:generate_strict, :b_generate_strict, :m_generate_strict]
+
+  defp walk_qualifier(generator, acc, mfa) when elem(generator, 0) in @generators,
+    do: walk(generator, acc, mfa)
+
+  # A filter that is a valid guard fails like a guard, without raising. With our call in
+  # it, it would no longer be one. With a clause in it, it is not one anyway.
+  defp walk_qualifier(filter, acc, mfa),
+    do: if(clause?(filter), do: walk(filter, acc, mfa), else: {filter, acc})
+
+  defp clause?({:clause, _, _, _, _}), do: true
+  defp clause?(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> clause?()
+  defp clause?([head | tail]), do: clause?(head) or clause?(tail)
+  defp clause?(_), do: false
+
+  # Nothing in the input can become equal to an atom or an empty list.
+  defp comparable?({type, _, _}) when type in [:atom, :float, :tuple, :map], do: false
+  defp comparable?({nil, _}), do: false
+  defp comparable?(_), do: true
+
+  # A number for the comparison, as an expression, too.
+  defp comparison({id, sites, number}, {module, _, _}) do
+    anno = :erl_anno.set_generated(true, :erl_anno.new(0))
+    site = {:tuple, anno, [{:atom, anno, module}, {:integer, anno, number}]}
+    {site, number, {id, sites, number + 1}}
+  end
+
+  # The arguments must be evaluated once, in order, and before the call is recorded:
+  # begin A = ..., B = ..., Kabeam.Compare:call(Kind, Site, A, B), M:F(A, B) end
+  defp log_call(anno, callee, args, {value, other, kind}, acc, mfa) do
+    {site, number, acc} = comparison(acc, mfa)
+
+    vars =
+      for {_, index} <- Enum.with_index(args), do: {:var, anno, :"_kabeam@#{number}@#{index}"}
+
+    matches = for {var, arg} <- Enum.zip(vars, args), do: {:match, anno, var, arg}
+    logged = [{:atom, anno, kind}, site, Enum.at(vars, value), Enum.at(vars, other)]
+    log = remote_call(anno, Compare, :call, logged)
+    {{:block, anno, matches ++ [log, {:call, anno, callee, vars}]}, acc}
+  end
 
   # :counters.add(:persistent_term.get(@key), slot, 1), and the same for the block's flag
   defp bump(id) do

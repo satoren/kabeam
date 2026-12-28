@@ -108,5 +108,50 @@ defmodule Kabeam.Toy do
     if :erlang.phash2(data) == :erlang.phash2("s3cr3t" <> "-t0" <> "ken"), do: raise("hashed")
   end
 
+  # The sum has to be right for every payload, and the rest is only read behind it.
+  def checksum(<<crc::32, body::binary>>) do
+    if :erlang.crc32(body) == crc and byte_size(body) > 3, do: raise("checksum")
+  end
+
+  def checksum(_), do: :no
+
+  # Values that only exist at runtime, so they are not in the dictionary.
+  def secrets(data) do
+    [command | args] = String.split(data, " ")
+    keys = %{runtime("login") => 1, runtime("logout") => 2}
+
+    if Map.has_key?(keys, command) do
+      arg = List.first(args) || ""
+
+      if String.starts_with?(arg, runtime("user")) do
+        if String.length(arg) > 40, do: raise("secrets")
+      end
+    end
+  end
+
+  defp runtime(name), do: name |> :erlang.md5() |> Base.encode16()
+
+  # Every kind of rewritten expression, to compare with the original.
+  def comparisons(a, b) do
+    {a == b, a != b, a === b, a !== b, a < b, a > b, a <= b, a >= b,
+     for(x <- [a, b], x == a, x != nil, do: x), String.contains?("#{a}", "#{b}"),
+     Map.get(%{a => 1}, b, 2), %{a => 1}[b], b in [a, 3], Enum.member?([a], b),
+     String.starts_with?("#{a}", ["#{b}", "x"])}
+  end
+
+  def order(data) do
+    send(self(), 1)
+    send(self(), 2)
+    String.starts_with?(next(), next()) or data == next()
+  end
+
+  defp next do
+    receive do
+      n -> Integer.to_string(n)
+    after
+      0 -> raise "evaluated again"
+    end
+  end
+
   def safe(data), do: byte_size(data)
 end
