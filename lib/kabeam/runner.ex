@@ -5,8 +5,12 @@ defmodule Kabeam.Runner do
 
   # A hang is looked at this many times, this many milliseconds apart. Few samples
   # may all be in the same function that a loop calls.
-  @samples 50
+  @samples 60
   @sample_interval 1
+
+  # On a busy machine the target may only be starting when the time is up, so the
+  # first samples do not count.
+  @warm_up 10
 
   # The VM records 8 frames by default and at most 64.
   @frames 64
@@ -34,7 +38,7 @@ defmodule Kabeam.Runner do
             result
 
           {:DOWN, ^ref, :process, ^pid, _} ->
-            {:crash, :timeout, {timeout, stacks}, List.first(stacks, [])}
+            {:crash, :timeout, {timeout, stacks}, List.last(stacks, [])}
         end
     end
   end
@@ -154,16 +158,24 @@ defmodule Kabeam.Runner do
   # The stack of a hang is a snapshot of running code, so lines and library frames vary.
   def signature({:crash, :timeout, {_, stacks}, stack}, modules) do
     own =
-      for stack <- stacks do
+      for stack <- settled(stacks) do
         for {module, _, _, _} = frame <- Enum.reverse(stack),
             module in modules,
             do: function(frame)
       end
 
-    {:timeout, hanging(own) || [outermost(stack)]}
+    # Without any of these functions, it was in code that is not instrumented.
+    {:timeout, own |> Enum.reject(&(&1 == [])) |> hanging() || [outermost(stack)]}
   end
 
   def signature({:crash, kind, _reason, stack}, modules), do: {kind, location(stack, modules)}
+
+  defp settled(stacks) do
+    case Enum.drop(stacks, @warm_up) do
+      [] -> stacks
+      rest -> rest
+    end
+  end
 
   @doc "Whether two signatures stand for the same bug."
   def same?({:timeout, a}, {:timeout, b}), do: Enum.any?(a, &(&1 in b))

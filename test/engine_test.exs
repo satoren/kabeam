@@ -298,6 +298,15 @@ defmodule Kabeam.EngineTest do
     assert ["A", "B"] = fuzz(Loops, opts).findings |> Enum.map(& &1.input) |> Enum.sort()
   end
 
+  test "a target that had not started when the time was up is the same bug" do
+    late = for _ <- 1..10, do: Kabeam.Runner.run(Loops, "CCB", timeout: 0)
+
+    for crash <- late do
+      assert {:timeout, [{Toy, :loop_b, 1}]} = Kabeam.Runner.signature(crash, [Toy])
+      assert Kabeam.Runner.format(crash) =~ "loop_b"
+    end
+  end
+
   @tag :tmp_dir
   test "a hang is minimized, or the command to do so is printed", %{tmp_dir: dir} do
     opts = [
