@@ -24,8 +24,8 @@ defmodule Mix.Tasks.Fuzz.Run do
     * `--dict FILE` - extra tokens, see `Kabeam.Dictionary` (default: `fuzz/NAME.dict`, if present)
     * `--keep-going` - do not stop at the first finding (an atom leak always stops)
 
-  With `--jobs`, `--runs` is the total of all processes. With `--keep-going`, more
-  than one of them may report the same bug.
+  With `--jobs`, `--runs` is the total of all processes. Only the first process that
+  finds a bug minimizes and reports it.
 
   Exits with status 1 when something was found or an input failed.
   """
@@ -82,7 +82,8 @@ defmodule Mix.Tasks.Fuzz.Run do
     Kabeam.Jobs.watch_parent()
     {target, defaults} = Kabeam.CLI.load(name)
     {file, opts} = Keyword.pop(opts, :dict)
-    result = Kabeam.Engine.run(target, opts ++ [dict: dictionary(name, file)] ++ defaults)
+    extra = [dict: dictionary(name, file), known_dir: Kabeam.Jobs.known_dir()]
+    result = Kabeam.Engine.run(target, opts ++ extra ++ defaults)
     if result.findings != [], do: exit({:shutdown, 1})
   end
 

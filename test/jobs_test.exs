@@ -25,13 +25,22 @@ defmodule Kabeam.JobsTest do
     defmodule Sample do
       def bug(<<"FU", _::binary>>), do: raise("bug")
       def bug(_), do: :ok
+      def bugs("A" <> _), do: raise("a")
+      def bugs("B" <> _), do: raise("b")
+      def bugs("C" <> _), do: Process.sleep(:infinity)
+      def bugs(_), do: :ok
       def halt("H" <> _), do: System.halt(3)
       def halt(_), do: :ok
       def fine(data), do: byte_size(data)
     end
     """)
 
-    for {name, call} <- [bug: "bug(data)", halt: "halt(data)", fine: "fine(data)"] do
+    for {name, call} <- [
+          bug: "bug(data)",
+          bugs: "bugs(data)",
+          halt: "halt(data)",
+          fine: "fine(data)"
+        ] do
       File.write!(Path.join(dir, "fuzz/#{name}.exs"), """
       defmodule Fuzz.#{Macro.camelize("#{name}")} do
         use Kabeam.Target
@@ -51,6 +60,21 @@ defmodule Kabeam.JobsTest do
     assert {out, 1} = mix(dir, ["fuzz.run", "bug", "--jobs", "3", "--seed", "1"])
     assert out =~ ~r/^\[\d\] FOUND error/m
     assert Path.wildcard(Path.join(dir, "fuzz/artifacts/bug/error-*")) != []
+  end
+
+  test "keep-going: each bug is reported by one worker, and again in the next run", %{dir: dir} do
+    # All workers start with these, so they find the bugs at the same time.
+    File.mkdir_p!(Path.join(dir, "fuzz/seeds/bugs"))
+    for bug <- ~w(A B C), do: File.write!(Path.join(dir, "fuzz/seeds/bugs/#{bug}"), bug <> "xxxx")
+    args = ~w(fuzz.run bugs --jobs 4 --keep-going --runs 2000 --timeout 50)
+
+    for _ <- 1..2 do
+      assert {out, 1} = mix(dir, args)
+      kinds = for [_, kind] <- Regex.scan(~r/^\[\d\] FOUND (\w+)/m, out), do: kind
+      assert Enum.sort(kinds) == ["error", "error", "timeout"], out
+      assert length(Path.wildcard(Path.join(dir, "fuzz/artifacts/bugs/*"))) == 3
+      assert Path.wildcard(Path.join(dir, "_build/dev/kabeam/*")) == []
+    end
   end
 
   test "runs are split, and no finding is success", %{dir: dir} do

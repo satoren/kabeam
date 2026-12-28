@@ -1,7 +1,7 @@
 defmodule Kabeam.Engine do
   @moduledoc "The fuzzing loop: pick, mutate, run, keep what reaches new behaviour."
 
-  alias Kabeam.{Coverage, Mutator, Runner, Setup}
+  alias Kabeam.{Coverage, Known, Mutator, Runner, Setup}
 
   # How often to print the status and to look for inputs of other processes.
   @tick 2_000
@@ -29,6 +29,7 @@ defmodule Kabeam.Engine do
     :opts,
     :started,
     :ticked,
+    :known,
     files: MapSet.new(),
     corpus: %{},
     execs: 0,
@@ -45,10 +46,12 @@ defmodule Kabeam.Engine do
 
   Options: `:modules` (required), `:seeds`, `:seeds_dir` (only read), `:corpus_dir`, `:artifact_dir`,
   `:dict` (extra tokens), `:runs`, `:max_time` (seconds), `:max_len`, `:timeout` (ms), `:memory` (MB),
-  `:keep_going`, `:seed`, `:quiet`, `:name` (of the target, for messages).
+  `:keep_going`, `:seed`, `:quiet`, `:name` (of the target, for messages),
+  `:known_dir` (an existing directory, empty at first).
 
   Several OS processes may use the same `:corpus_dir`: each one picks up the
-  inputs that the others save.
+  inputs that the others save. With the same `:known_dir`, only one of them reports
+  each bug. Use a new one for every session, or bugs that come back are not reported.
 
   Returns `%{execs, edges, total_edges, corpus, findings}`.
   """
@@ -71,7 +74,8 @@ defmodule Kabeam.Engine do
       dict: List.to_tuple(dict),
       opts: opts,
       started: now,
-      ticked: now
+      ticked: now,
+      known: Known.new(opts[:known_dir])
     }
 
     log(state, "seed=#{seed} branches=#{coverage.size} dict=#{length(dict)}")
@@ -177,7 +181,7 @@ defmodule Kabeam.Engine do
 
     # An atom leak always stops the run: going on would exhaust the atom table and kill the VM.
     (state.findings != %{} and !opts[:keep_going]) or
-      Map.has_key?(state.findings, :atom_leak) or
+      Known.member?(state.known, :atom_leak) or
       (opts[:runs] != nil and state.execs >= opts[:runs]) or
       (opts[:max_time] != nil and elapsed(state) >= opts[:max_time] * 1000)
   end
@@ -286,25 +290,31 @@ defmodule Kabeam.Engine do
   defp found(state, data, crash) do
     signature = Runner.signature(crash, state.opts[:modules])
 
-    if Enum.any?(Map.keys(state.findings), &Runner.same?(&1, signature)) do
-      state
-    else
+    {new?, known} = Known.add(state.known, signature)
+    state = %{state | known: known}
+
+    if new? do
       {data, crash, done?} = minimize_finding(state, data, crash)
       state = add_finding(state, signature, elem(crash, 1), data, Runner.format(crash))
       unless done?, do: log(state, hint(state, signature))
+      state
+    else
       state
     end
   end
 
   defp atom_leak(state, data) do
-    if Map.has_key?(state.findings, :atom_leak) do
-      state
-    else
+    {new?, known} = Known.add(state.known, :atom_leak)
+    state = %{state | known: known}
+
+    if new? do
       message =
         "** atom leak: #{state.atom_runs} runs created #{state.atoms} new atoms. " <>
           "Look for String.to_atom/1 or binary_to_term/1 on untrusted input."
 
       add_finding(state, :atom_leak, :atom_leak, data, message)
+    else
+      state
     end
   end
 
