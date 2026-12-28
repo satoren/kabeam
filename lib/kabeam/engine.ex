@@ -29,6 +29,12 @@ defmodule Kabeam.Engine do
   # At most 1 out of this many parts of the time goes into that.
   @compare_share 8
 
+  # Longer inputs, in bytes, are shortened with up to this many runs, which take at most
+  # 1 out of this many parts of the time.
+  @trim_size 16
+  @trim_runs 64
+  @trim_share 4
+
   defstruct [
     :target,
     :coverage,
@@ -42,6 +48,7 @@ defmodule Kabeam.Engine do
     fresh: [],
     spent: 0,
     solving: 0,
+    trimming: 0,
     execs: 0,
     edges: 0,
     atoms: 0,
@@ -52,7 +59,8 @@ defmodule Kabeam.Engine do
   # `corpus` maps 0, 1, 2... to `{data, sum of the weights up to and including this one}`.
   # `fresh` has the inputs found by this process whose comparisons were not looked at yet.
   # `spent` is the time of all runs in microseconds, and `solving` the part of it that went
-  # into trying compared values. A run counts as at least `@fast`.
+  # into trying compared values, `trimming` that into shortening inputs. A run counts as at
+  # least `@fast`.
 
   @doc """
   Fuzzes `target` until a limit or the first finding is reached.
@@ -289,7 +297,8 @@ defmodule Kabeam.Engine do
     atoms = :erlang.system_info(:atom_count)
     {time, result} = :timer.tc(fn -> Setup.run(state.target, data, state.opts) end)
     new_atoms = :erlang.system_info(:atom_count) - atoms
-    {new?, edges} = collect(state.coverage, result)
+    {new, edges} = collect(state.coverage, result)
+    new? = new != []
 
     state = %{
       state
@@ -299,6 +308,9 @@ defmodule Kabeam.Engine do
         atoms: state.atoms + new_atoms,
         atom_runs: state.atom_runs + if(new_atoms > 0, do: 1, else: 0)
     }
+
+    {state, data} =
+      if new? and save? and result == :ok, do: trim(state, data, new), else: {state, data}
 
     state = if new? and save?, do: %{state | fresh: [data | state.fresh]}, else: state
 
@@ -323,10 +335,59 @@ defmodule Kabeam.Engine do
   # Their coverage must then not count as seen, or faster inputs would be dropped.
   defp collect(coverage, {:crash, kind, _, _}) when kind in [:timeout, :killed] do
     Coverage.clear(coverage)
-    {false, 0}
+    {[], 0}
   end
 
-  defp collect(coverage, _result), do: Coverage.collect(coverage)
+  defp collect(coverage, _result), do: Coverage.collect_new(coverage)
+
+  # Mutations of a long input are slow and rarely hit a byte that matters. So this leaves out
+  # parts of `data`, as long as it still does what is `new` about it and reaches all the
+  # branches that it did. Without the second, an input would lose what others can build on.
+  defp trim(state, data, new) do
+    if byte_size(data) > @trim_size and state.trimming * @trim_share <= state.spent and
+         not stop?(state) do
+      before = state.spent
+      {state, _result, features} = try_trimmed(state, data, &Coverage.features/1)
+
+      {state, data} =
+        trim(state, data, new ++ features, 0, div(byte_size(data), 2), @trim_runs)
+
+      {%{state | trimming: state.trimming + state.spent - before}, data}
+    else
+      {state, data}
+    end
+  end
+
+  # Leaves out `size` bytes at `at`, and then the same further on or half of it.
+  defp trim(state, data, _features, _at, size, runs) when size == 0 or runs == 0,
+    do: {state, data}
+
+  defp trim(state, data, features, at, size, runs) when at >= byte_size(data),
+    do: trim(state, data, features, 0, div(size, 2), runs)
+
+  defp trim(state, data, features, at, size, runs) do
+    {head, rest} = :erlang.split_binary(data, at)
+    skipped = min(size, byte_size(rest))
+    shorter = head <> binary_part(rest, skipped, byte_size(rest) - skipped)
+    {state, result, same?} = try_trimmed(state, shorter, &Coverage.reached?(&1, features))
+
+    cond do
+      stop?(state) -> {state, data}
+      # The next one may take as long.
+      match?({:crash, kind, _, _} when kind in [:timeout, :killed], result) -> {state, data}
+      result == :ok and same? -> trim(state, shorter, features, at, size, runs - 1)
+      true -> trim(state, data, features, at + size, size, runs - 1)
+    end
+  end
+
+  # What `look` returns about the coverage, which then does not count as seen.
+  defp try_trimmed(state, data, look) do
+    {time, result} = :timer.tc(fn -> Setup.run(state.target, data, state.opts) end)
+    seen = look.(state.coverage)
+    Coverage.clear(state.coverage)
+    state = %{state | execs: state.execs + 1, spent: state.spent + max(time, @fast)}
+    {if(result == :ok, do: state, else: found(state, data, result)), result, seen}
+  end
 
   defp keep(state, data, time, save?) do
     state =

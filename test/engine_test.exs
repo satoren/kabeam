@@ -44,6 +44,16 @@ defmodule Kabeam.EngineTest do
     end
   end
 
+  defmodule Padded do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.padded(data, [])
+  end
+
+  defmodule Size do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.padded(data, 100..230)
+  end
+
   defmodule Chain do
     use Kabeam.Target
 
@@ -506,6 +516,25 @@ defmodule Kabeam.EngineTest do
     Toy.strict("no")
     Kabeam.Coverage.clear(coverage)
     assert Kabeam.Coverage.active(coverage) == []
+  end
+
+  test "what a new input does not need is left out before it is kept" do
+    padding = String.duplicate("x", 400)
+
+    for seed <- 1..5 do
+      %{corpus: corpus, execs: 2000} = fuzz(Padded, runs: 2000, seed: seed, seeds: [padding])
+      assert padding in corpus
+      assert Enum.any?(corpus, &(&1 =~ "KEY"))
+      for data <- corpus, data =~ "KEY", do: assert(byte_size(data) < 40)
+    end
+  end
+
+  test "a crash that shows up while an input is shortened is reported" do
+    padding = String.duplicate("x", 400)
+
+    # Without that, it takes about 100 runs on average.
+    execs = for seed <- 1..12, do: fuzz(Size, runs: 400, seed: seed, seeds: [padding]).execs
+    assert execs |> Enum.sort() |> Enum.at(5) < 60
   end
 
   test "compared values do not take the time of all other inputs" do

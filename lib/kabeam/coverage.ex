@@ -76,38 +76,58 @@ defmodule Kabeam.Coverage do
   Folds the last run into the global map and clears the counters.
   Returns `{new_behaviour?, newly_reached_branches}`.
   """
-  def collect(%__MODULE__{counters: counters, runs: runs, seen: seen, size: size}) do
+  def collect(coverage) do
+    {features, edges} = collect_new(coverage)
+    {features != [], edges}
+  end
+
+  @doc "Like `collect/1`, but returns what is new, for `reached?/2`, instead of whether anything is."
+  def collect_new(%__MODULE__{counters: counters, runs: runs, seen: seen, size: size}) do
     reached = :atomics.exchange(counters, @reached, 0)
     :counters.add(runs, 1, 1)
 
     if rem(:counters.get(runs, 1), @sweep) == 0,
-      do: collect_all(counters, seen, size, false, 0),
-      else: collect_reached(counters, seen, min(reached, size), false, 0)
+      do: collect_all(counters, seen, size, [], 0),
+      else: collect_reached(counters, seen, min(reached, size), [], 0)
   end
 
-  defp collect_all(_counters, _seen, 0, new?, edges), do: {new?, edges}
-
-  defp collect_all(counters, seen, id, new?, edges) do
-    {new?, edges} = collect(counters, seen, id, new?, edges)
-    collect_all(counters, seen, id - 1, new?, edges)
+  @doc "Every branch that the last run reached, for `reached?/2`, whatever the number of hits."
+  def features(%__MODULE__{counters: counters, size: size}) do
+    reached = min(:atomics.get(counters, @reached), size)
+    for i <- 1..reached//1, id = :atomics.get(counters, 2 * i + 1), id != 0, do: {id, 0}
   end
 
-  defp collect_reached(_counters, _seen, 0, new?, edges), do: {new?, edges}
+  @doc "Whether the last run did all of that, too."
+  def reached?(%__MODULE__{counters: counters}, features) do
+    Enum.all?(features, fn {id, bit} ->
+      hits = :atomics.get(counters, slot(id))
+      hits > 0 and (bit == 0 or bucket(hits) == bit)
+    end)
+  end
 
-  defp collect_reached(counters, seen, index, new?, edges) do
-    {new?, edges} = collect(counters, seen, listed(counters, index), new?, edges)
-    collect_reached(counters, seen, index - 1, new?, edges)
+  defp collect_all(_counters, _seen, 0, new, edges), do: {new, edges}
+
+  defp collect_all(counters, seen, id, new, edges) do
+    {new, edges} = collect(counters, seen, id, new, edges)
+    collect_all(counters, seen, id - 1, new, edges)
+  end
+
+  defp collect_reached(_counters, _seen, 0, new, edges), do: {new, edges}
+
+  defp collect_reached(counters, seen, index, new, edges) do
+    {new, edges} = collect(counters, seen, listed(counters, index), new, edges)
+    collect_reached(counters, seen, index - 1, new, edges)
   end
 
   # 0 if a process has only just counted it.
   defp listed(counters, index), do: :atomics.exchange(counters, 2 * index + 1, 0)
 
-  defp collect(_counters, _seen, 0, new?, edges), do: {new?, edges}
+  defp collect(_counters, _seen, 0, new, edges), do: {new, edges}
 
-  defp collect(counters, seen, id, new?, edges) do
+  defp collect(counters, seen, id, new, edges) do
     case :atomics.exchange(counters, slot(id), 0) do
       0 ->
-        {new?, edges}
+        {new, edges}
 
       hits ->
         bit = bucket(hits)
@@ -115,15 +135,15 @@ defmodule Kabeam.Coverage do
 
         cond do
           (old &&& bit) != 0 ->
-            {new?, edges}
+            {new, edges}
 
           old == 0 ->
             :atomics.put(seen, id, bit)
-            {true, edges + 1}
+            {[{id, bit} | new], edges + 1}
 
           true ->
             :atomics.put(seen, id, old ||| bit)
-            {true, edges}
+            {[{id, bit} | new], edges}
         end
     end
   end
