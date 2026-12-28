@@ -81,10 +81,9 @@ defmodule Kabeam.Runner do
   defp start(fun, opts) do
     words = (Keyword.get(opts, :memory, 256) * 1024 * 1024) |> div(:erlang.system_info(:wordsize))
 
-    :erlang.spawn_opt(
-      fn -> exit({@tag, fun.()}) end,
-      [:monitor, max_heap_size: %{size: words, kill: true, error_logger: false}]
-    )
+    # OTP versions before 27 ignore `include_shared_binaries`.
+    limit = %{size: words, kill: true, error_logger: false, include_shared_binaries: true}
+    :erlang.spawn_opt(fn -> exit({@tag, fun.()}) end, [:monitor, max_heap_size: limit])
   end
 
   @doc "The result for something linked to the target that ended with `reason`."

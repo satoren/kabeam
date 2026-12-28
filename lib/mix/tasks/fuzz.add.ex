@@ -14,6 +14,7 @@ defmodule Mix.Tasks.Fuzz.Add do
     Mix.Generator.create_file(path, """
     defmodule Fuzz.#{Macro.camelize(name)} do
       # instrument: [MyApp.Parser]  only guide by these modules (default: whole app)
+      #   {:app, :jason} is every module of an application, such as a dependency
       # allow: [ArgumentError]      exceptions that are expected
       use Kabeam.Target
 

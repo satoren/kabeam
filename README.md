@@ -48,6 +48,7 @@ Start servers or applications that the code needs in an optional `setup/0`. If a
 | `mix fuzz.add NAME` | Creates a target |
 | `mix fuzz.list` | Lists the targets and the number of saved inputs |
 | `mix fuzz.run NAME` | Fuzzes |
+| `mix fuzz.run --all --max-time 60` | Fuzzes every target for this many seconds |
 | `mix fuzz.run NAME FILE_OR_DIR...` | Runs saved inputs without mutation, to reproduce a finding or as a regression test |
 | `mix fuzz.tmin NAME FILE` | Shrinks a failing input, including hangs and heap blowups |
 | `mix fuzz.cmin NAME` | **Deletes** files in `fuzz/corpus/NAME` that add no coverage. Seeds are kept |
@@ -56,6 +57,14 @@ Start servers or applications that the code needs in an optional `setup/0`. If a
 `mix fuzz.run NAME --jobs 4` fuzzes in four OS processes that share the corpus. The first finding stops all of them. With `--keep-going`, they go on, and only the first process that finds a bug minimizes and reports it.
 
 See `mix help fuzz.run` and so on for the options.
+
+### Dependencies
+
+By default, only the modules of your own application guide the fuzzer. To look into a dependency as well, name the applications:
+
+```elixir
+use Kabeam.Target, instrument: [{:app, :my_app}, {:app, :jason}]
+```
 
 ### Regression tests
 
@@ -70,6 +79,45 @@ end
 ```
 
 It runs the files in `fuzz/seeds/` and `fuzz/artifacts/`, so commit the artifacts of the bugs that you find. The test fails until the bug is fixed, and again if it comes back. See `Kabeam.Replay` for options, such as `timeout: 100`.
+
+### Scheduled fuzzing
+
+`mix fuzz.run --all --max-time 60` fuzzes each target for a minute, one after the other. It fails at the end if there was a finding. With GitHub Actions, for example:
+
+```yaml
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.20"
+          otp-version: "29"
+      - run: mix deps.get
+      # Go on from the inputs of the last run.
+      - uses: actions/cache@v6
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - run: mix fuzz.run --all --max-time 300 --jobs 4
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+```
+
+The cache is only saved by a run without findings.
 
 ### Erlang
 
@@ -136,7 +184,7 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 - Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug. For a hang, the function that loops counts, or all functions of the recursion. So two hangs in the same recursion are reported as one until the first is fixed.
 - A heap blowup leaves no stack trace, so only the first one per run is reported, also with `--jobs`.
 - An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
-- The heap limit does not count large binaries, which live outside the heap.
+- Before OTP 27, the memory limit does not count large binaries, which live outside the heap.
 - A crash in another process started by the target is only detected if that process is linked.
 - One input is not enough to reproduce an atom leak, so replaying it prints `OK`.
 

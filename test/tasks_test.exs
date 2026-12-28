@@ -107,6 +107,23 @@ defmodule Kabeam.TasksTest do
     end
   end
 
+  test "{:app, name} in :instrument stands for its modules", %{tmp_dir: dir} do
+    instrument(dir, "[Kabeam.Toy, {:app, :eex}, EEx]")
+    {_, out} = mix(dir, "fuzz.run", ["toy", "--runs", "1"])
+    [_, both] = Regex.run(~r/branches=(\d+)/, out)
+
+    target(dir, "nested(data)")
+    {_, out} = mix(dir, "fuzz.run", ["toy", "--runs", "1"])
+    [_, own] = Regex.run(~r/branches=(\d+)/, out)
+    assert String.to_integer(both) > String.to_integer(own) + 100
+
+    instrument(dir, "[{:app, :nope}]")
+
+    assert_raise Mix.Error, ~r"fuzz/toy.exs: no such application in :instrument: :nope$", fn ->
+      mix(dir, "fuzz.run", ["toy", "--runs", "1"])
+    end
+  end
+
   test "a module that cannot be instrumented is reported at the start and the end", %{
     tmp_dir: dir
   } do

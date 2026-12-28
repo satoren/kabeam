@@ -98,7 +98,7 @@ defmodule Kabeam.JobsTest do
 
     code = """
     System.put_env("PATH", #{inspect(tmp_dir)} <> ":" <> System.get_env("PATH"))
-    IO.inspect(Kabeam.Jobs.run([["1"], ["2"]], false), label: "failed")
+    IO.inspect(Kabeam.Jobs.run([{1, ["1"]}, {2, ["2"]}], false), label: "failed")
     """
 
     assert {out, 0} = mix(dir, ["run", "-e", code])
@@ -109,5 +109,25 @@ defmodule Kabeam.JobsTest do
   test "a VM that dies is reported", %{dir: dir} do
     assert {out, 1} = mix(dir, ["fuzz.run", "halt", "--jobs", "2", "--seed", "1"])
     assert out =~ "worker died with status 3"
+  end
+
+  test "--all goes on after a target that fails", %{dir: dir} do
+    assert {out, 1} = mix(dir, ~w(fuzz.run --all --runs 20000 --seed 1 --timeout 50))
+    assert out =~ ~r/^\[bug\] FOUND error/m
+    assert out =~ ~r/^\[bugs\] FOUND /m
+    assert out =~ ~r/^\[fine\] #20000 cov:/m
+    assert out =~ "[halt] ** worker died with status 3"
+    assert out =~ "4 targets, 3 failed\nFailed: bug, bugs, halt\n"
+  end
+
+  test "--all with --jobs, and mistakes", %{dir: dir} do
+    assert {out, 1} = mix(dir, ~w(fuzz.run --all --runs 100 --jobs 2))
+    assert out =~ ~r/^\[fine 1\] #50 cov:/m
+    assert out =~ ~r/^\[fine 2\] #50 cov:/m
+
+    assert {out, 1} = mix(dir, ~w(fuzz.run --all))
+    assert out =~ "--all needs --max-time or --runs"
+    assert {out, 1} = mix(dir, ~w(fuzz.run bug --all --runs 1))
+    assert out =~ "Usage:"
   end
 end
