@@ -22,7 +22,7 @@ defmodule Kabeam.Target do
       @impl true
       def describe(data), do: edits(data)
 
-  Options:
+  Options, which are evaluated when fuzzing starts, not for every input:
 
     * `:instrument` - modules whose branches guide the fuzzer.
       Defaults to every module of the current Mix application. It is an error if one
