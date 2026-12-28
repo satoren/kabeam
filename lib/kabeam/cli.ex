@@ -10,10 +10,12 @@ defmodule Kabeam.CLI do
     parsed
   end
 
-  @doc "Loads `fuzz/NAME.exs`. Returns the target and the options for `Kabeam.Engine`."
+  @doc "Loads `fuzz/support/` and `fuzz/NAME.exs`. Returns the target and the options for `Kabeam.Engine`."
   def load(name) do
     path = Path.join("fuzz", name <> ".exs")
     unless File.exists?(path), do: Mix.raise("#{path} not found. Create it: mix fuzz.add #{name}")
+
+    load_support()
 
     target =
       path
@@ -27,9 +29,20 @@ defmodule Kabeam.CLI do
     {target,
      [
        modules: Keyword.get_lazy(target.__kabeam__(), :instrument, &app_modules/0),
+       name: name,
+       seeds_dir: Path.join(["fuzz", "seeds", name]),
        corpus_dir: Path.join(["fuzz", "corpus", name]),
        artifact_dir: Path.join(["fuzz", "artifacts", name])
      ]}
+  end
+
+  # Unlike `Code.require_file/1`, the order of the files does not matter.
+  defp load_support do
+    paths = Path.wildcard("fuzz/support/**/*.{ex,exs}")
+
+    with [_ | _] <- paths,
+         {:error, _, _} <- Kernel.ParallelCompiler.compile(paths, return_diagnostics: true),
+         do: Mix.raise("could not compile fuzz/support")
   end
 
   @doc "Expands directories to the files in them."

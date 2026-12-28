@@ -5,8 +5,8 @@ defmodule Mix.Tasks.Fuzz.Cmin do
 
       mix fuzz.cmin NAME [--timeout MS] [--memory MB]
 
-  Hand-written seeds are deleted too when they are redundant. Inputs that crash
-  or hang are always kept.
+  Files in `fuzz/seeds/NAME` are never deleted. What they cover makes files in the
+  corpus redundant. Inputs that crash or hang are always kept.
   """
 
   use Mix.Task

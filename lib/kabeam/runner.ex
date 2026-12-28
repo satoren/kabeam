@@ -3,6 +3,15 @@ defmodule Kabeam.Runner do
 
   @tag :__kabeam_result__
 
+  # A hang is looked at this many times, this many milliseconds apart. Few samples
+  # may all be in the same function that a loop calls.
+  @samples 50
+  @sample_interval 1
+
+  # The VM records 8 frames by default and at most 64.
+  @frames 64
+  @shown_frames 8
+
   @doc """
   Returns `:ok` or `{:crash, kind, reason, stacktrace}`.
   `kind` is `:error`, `:exit`, `:throw`, `:timeout` or `:killed`.
@@ -10,35 +19,91 @@ defmodule Kabeam.Runner do
   def run(target, data, opts) do
     allow = Keyword.get(target.__kabeam__(), :allow, [])
     timeout = Keyword.get(opts, :timeout, 1_000)
-    words = (Keyword.get(opts, :memory, 256) * 1024 * 1024) |> div(:erlang.system_info(:wordsize))
-
-    {pid, ref} =
-      :erlang.spawn_opt(
-        fn -> exit({@tag, execute(target, data, allow)}) end,
-        [:monitor, max_heap_size: %{size: words, kill: true, error_logger: false}]
-      )
+    {pid, ref} = start(fn -> execute(target, data, allow) end, opts)
 
     receive do
       {:DOWN, ^ref, :process, ^pid, reason} -> result(reason, allow)
     after
       timeout ->
-        # Where it hangs. nil if it has just ended.
-        info = Process.info(pid, :current_stacktrace)
+        # Where it hangs. Empty if it has just ended.
+        stacks = sample(pid)
         Process.exit(pid, :kill)
 
         receive do
-          {:DOWN, ^ref, :process, ^pid, {@tag, result}} -> result
-          {:DOWN, ^ref, :process, ^pid, _} -> {:crash, :timeout, timeout, stack(info)}
+          {:DOWN, ^ref, :process, ^pid, {@tag, result}} when stacks == [] ->
+            result
+
+          {:DOWN, ^ref, :process, ^pid, _} ->
+            {:crash, :timeout, {timeout, stacks}, List.first(stacks, [])}
         end
     end
+  end
+
+  @doc "What the target's `describe/1` says about `data`, as text, or nil if it has none."
+  def describe(target, data, opts) do
+    if function_exported?(target, :describe, 1) do
+      {pid, ref} = start(fn -> describe(target, data) end, opts)
+
+      receive do
+        {:DOWN, ^ref, :process, ^pid, {@tag, text}} -> text
+        {:DOWN, ^ref, :process, ^pid, reason} -> "(describe/1 failed: #{inspect(reason)})"
+      after
+        Keyword.get(opts, :timeout, 1_000) ->
+          Process.exit(pid, :kill)
+          receive do: ({:DOWN, ^ref, :process, ^pid, _} -> "(describe/1 timed out)")
+      end
+    end
+  end
+
+  # It must not end the fuzzer, whatever the input is.
+  defp describe(target, data) do
+    case target.describe(data) do
+      text when is_binary(text) -> printable(text, <<>>)
+      term -> inspect(term, pretty: true, limit: :infinity, printable_limit: :infinity)
+    end
+  catch
+    kind, reason ->
+      printable(
+        "(describe/1 failed: #{Exception.format_banner(kind, reason, __STACKTRACE__)})",
+        <<>>
+      )
+  end
+
+  defp start(fun, opts) do
+    words = (Keyword.get(opts, :memory, 256) * 1024 * 1024) |> div(:erlang.system_info(:wordsize))
+
+    :erlang.spawn_opt(
+      fn -> exit({@tag, fun.()}) end,
+      [:monitor, max_heap_size: %{size: words, kill: true, error_logger: false}]
+    )
   end
 
   @doc "The result for something linked to the target that ended with `reason`."
   def exited(target, reason),
     do: result(reason, Keyword.get(target.__kabeam__(), :allow, []))
 
-  defp stack({:current_stacktrace, stack}), do: stack
-  defp stack(nil), do: []
+  defp sample(pid) do
+    depth = :erlang.system_flag(:backtrace_depth, @frames)
+
+    try do
+      sample(pid, @samples)
+    after
+      :erlang.system_flag(:backtrace_depth, depth)
+    end
+  end
+
+  defp sample(_pid, 0), do: []
+
+  defp sample(pid, count) do
+    case Process.info(pid, :current_stacktrace) do
+      {:current_stacktrace, stack} ->
+        if count > 1, do: Process.sleep(@sample_interval)
+        [stack | sample(pid, count - 1)]
+
+      nil ->
+        []
+    end
+  end
 
   defp result({@tag, result}, _allow), do: result
   defp result(:killed, _allow), do: {:crash, :killed, :memory_limit_or_kill, []}
@@ -86,18 +151,63 @@ defmodule Kabeam.Runner do
   def signature({:crash, :error, exception, stack}, modules),
     do: {:error, exception.__struct__, location(stack, modules)}
 
-  # The stack of a hang is a snapshot of a running loop, so lines and library frames vary.
-  def signature({:crash, :timeout, _, stack}, modules) do
-    own = Enum.find(stack, fn {module, _, _, _} -> module in modules end) || outermost(stack)
-    {:timeout, own && own |> frame() |> Tuple.delete_at(3)}
+  # The stack of a hang is a snapshot of running code, so lines and library frames vary.
+  def signature({:crash, :timeout, {_, stacks}, stack}, modules) do
+    own =
+      for stack <- stacks do
+        for {module, _, _, _} = frame <- Enum.reverse(stack),
+            module in modules,
+            do: function(frame)
+      end
+
+    {:timeout, hanging(own) || [outermost(stack)]}
   end
 
   def signature({:crash, kind, _reason, stack}, modules), do: {kind, location(stack, modules)}
 
+  @doc "Whether two signatures stand for the same bug."
+  def same?({:timeout, a}, {:timeout, b}), do: Enum.any?(a, &(&1 in b))
+  def same?(a, b), do: a == b
+
+  # The functions to blame, given several stacks of the same hang, outermost function first.
+  #
+  # The loop is in the last function that all of them share: what it calls comes and
+  # goes. In a recursion that is an arbitrary level of it, so take all of its functions.
+  # Another stack may miss some of them, hence `same?/2`.
+  defp hanging(stacks) do
+    shared = Enum.reduce(stacks, List.first(stacks, []), &common_prefix/2)
+    longest = Enum.max_by(stacks, &length/1, fn -> [] end)
+
+    case {recursion(longest, length(shared) - 1), shared} do
+      {[_ | _] = functions, _} -> functions
+      {[], [_ | _]} -> [List.last(shared)]
+      # Functions that tail call each other replace each other's frames.
+      {[], []} -> stacks |> Enum.flat_map(&Enum.take(&1, 1)) |> Enum.uniq() |> presence()
+    end
+  end
+
+  defp presence([]), do: nil
+  defp presence(list), do: list
+
+  defp common_prefix([frame | a], [frame | b]), do: [frame | common_prefix(a, b)]
+  defp common_prefix(_, _), do: []
+
+  # The functions that are called both at or before `index` and at or after it. If nothing
+  # is shared, a deep stack was cut off at different places: then all that repeat.
+  defp recursion(stack, index) do
+    stack
+    |> Enum.with_index()
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.filter(fn {_, [first | rest]} ->
+      rest != [] and (index < 0 or index in first..List.last(rest))
+    end)
+    |> Enum.map(&elem(&1, 0))
+  end
+
   # The target's code leaves no frame when it ends in a tail call, so use what it called.
   defp outermost(stack) do
     case Enum.split_while(stack, fn {module, _, _, _} -> module != __MODULE__ end) do
-      {[_ | _] = frames, [_ | _]} -> List.last(frames)
+      {[_ | _] = frames, [_ | _]} -> frames |> List.last() |> function()
       _ -> nil
     end
   end
@@ -121,11 +231,17 @@ defmodule Kabeam.Runner do
     {module, function, arity, info[:line]}
   end
 
+  defp function(frame), do: frame |> frame() |> Tuple.delete_at(3)
+
   @doc "Always valid UTF-8, although messages often quote the input."
   def format(crash), do: crash |> message() |> printable(<<>>)
 
-  defp message({:crash, :timeout, ms, stack}) do
-    frames = Enum.take_while(stack, fn {module, _, _, _} -> module != __MODULE__ end)
+  defp message({:crash, :timeout, {ms, _}, stack}) do
+    frames =
+      stack
+      |> Enum.take_while(fn {module, _, _, _} -> module != __MODULE__ end)
+      |> Enum.take(@shown_frames)
+
     text = "** timeout: no result within #{ms} ms"
     if frames == [], do: text, else: text <> "\n" <> Exception.format_stacktrace(frames)
   end
