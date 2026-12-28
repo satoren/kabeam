@@ -131,6 +131,76 @@ defmodule Kabeam.Toy do
 
   defp runtime(name), do: name |> :erlang.md5() |> Base.encode16()
 
+  # The same behind patterns and guards, which cannot call anything.
+  def pattern(<<crc::32, size::16, body::binary>>) when size == byte_size(body) do
+    case :erlang.crc32(body) do
+      ^crc -> tag(body)
+      _ -> :no
+    end
+  end
+
+  def pattern(_), do: :no
+
+  defp tag(<<_::8, 0xCAFEBABE::32, _::binary>>), do: raise("pattern")
+  defp tag(_), do: :no
+
+  def matches(a, b) do
+    c = {a, b}
+
+    [
+      case(a,
+        do: (
+          ^b -> 1
+          {^b, _} -> 2
+          "ab" <> ^b -> 3
+          [x, x] -> x
+          _ -> 4
+        )
+      ),
+      case(c,
+        do: (
+          {x, x} -> x
+          {x, y} when hd(x) == y or x > 1000 -> y
+          {_, z} -> z
+        )
+      ),
+      case(b,
+        do: (
+          <<n, x::binary-size(n), "tail", _::binary>> when x != a -> x
+          _ -> 0
+        )
+      ),
+      case(a,
+        do: (
+          %{"key" => "value", ^b => v} -> v
+          %{k: k} when k == b -> k
+          _ -> 0
+        )
+      ),
+      heads(a, b),
+      try(do: strict_heads(a, b), rescue: (e -> {e, List.first(__STACKTRACE__)})),
+      try(do: ^b = a, rescue: (e -> e)),
+      try(
+        do:
+          case(a,
+            do: (
+              ^b -> 1
+              "xyz" -> 2
+            )
+          ),
+        rescue: (e -> e)
+      )
+    ]
+  end
+
+  defp heads("ab" <> rest, rest), do: {:rest, rest}
+  defp heads(<<0x0102::16, r::binary>>, b) when r == b or b === "x", do: r
+  defp heads([a | _] = list, a) when length(list) != 300, do: list
+  defp heads(a, _), do: a
+
+  defp strict_heads("abc", b), do: b
+  defp strict_heads(a, b) when a == b and a > 500, do: a
+
   # Every kind of rewritten expression, to compare with the original.
   def comparisons(a, b) do
     {a == b, a != b, a === b, a !== b, a < b, a > b, a <= b, a >= b,

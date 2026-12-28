@@ -25,7 +25,7 @@ defmodule Kabeam.Engine do
   # Runs that try the compared values of one input, and how often, in 1 out of this many,
   # to do that with another input.
   @compare_runs 32
-  @compare_again 64
+  @compare_again 128
 
   defstruct [
     :target,
@@ -209,13 +209,19 @@ defmodule Kabeam.Engine do
         _ -> state
       end
 
-    data
-    |> Compare.candidates(pairs, @compare_runs, max_len(state))
-    |> Enum.reduce_while(state, fn candidate, state ->
-      if stop?(state),
-        do: {:halt, state},
-        else: {:cont, state |> execute(candidate, true) |> tick()}
-    end)
+    candidates = Compare.candidates(data, pairs, @compare_runs, max_len(state))
+
+    state =
+      Enum.reduce_while(candidates, state, fn candidate, state ->
+        if stop?(state),
+          do: {:halt, state},
+          else: {:cont, state |> execute(candidate, true) |> tick()}
+      end)
+
+    # Behind a length that is right now, there may be a checksum that is still wrong.
+    if candidates != [] and not stop?(state) and :rand.uniform(2) == 1,
+      do: solve(state, Enum.random(candidates)),
+      else: state
   end
 
   defp max_len(state), do: state.opts[:max_len] || 4096
