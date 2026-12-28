@@ -1,13 +1,13 @@
 # kabeam
 
-A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It has no dependencies. This is an early version.
+A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It has no runtime dependencies. This is an early version.
 
 ## Usage
 
 Add it to the `mix.exs` of the project you want to fuzz:
 
 ```elixir
-{:kabeam, path: "../kabeam", only: [:dev, :test], runtime: false}
+{:kabeam, "~> 0.1", only: [:dev, :test], runtime: false}
 ```
 
 ```sh
@@ -110,7 +110,16 @@ end
 
 ```sh
 mix test
+mix deps.get && mix docs   # writes the documentation to doc/
 ```
+
+To release, set `@version` in `mix.exs`, merge that into `main`, and push a tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The release workflow runs the tests and publishes to Hex. It needs no key: the package on hex.pm has a workload identity for this repository, `release.yml` and the `hex` environment. If the package requires approval, a maintainer then approves the staged release on hex.pm.
 
 ## License
 
