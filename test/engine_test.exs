@@ -44,6 +44,25 @@ defmodule Kabeam.EngineTest do
     end
   end
 
+  defmodule Padded do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.padded(data, [])
+  end
+
+  defmodule Size do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.padded(data, 100..230)
+  end
+
+  defmodule Chain do
+    use Kabeam.Target
+
+    def fuzz(data) do
+      if Kabeam.Compare.tracing?(), do: :counters.add(:persistent_term.get(__MODULE__), 1, 1)
+      Toy.chain(0, data)
+    end
+  end
+
   defmodule Strict do
     use Kabeam.Target
     def fuzz(data), do: Toy.strict(data)
@@ -477,6 +496,55 @@ defmodule Kabeam.EngineTest do
     test "an error in setup is raised" do
       assert_raise RuntimeError, "no database", fn -> fuzz(BadSetup) end
     end
+  end
+
+  test "a branch that was counted but not listed is not lost" do
+    coverage = Kabeam.Coverage.instrument([Toy])
+    Toy.magic("no")
+    assert {true, edges} = Kabeam.Coverage.collect(coverage)
+    assert edges > 0
+    Toy.magic("no")
+    assert {false, 0} = Kabeam.Coverage.collect(coverage)
+
+    # As if the process had been killed right after the counting.
+    Toy.strict("no")
+    :atomics.put(coverage.counters, 1, 0)
+    assert {false, 0} = Kabeam.Coverage.collect(coverage)
+    Toy.strict("no")
+    assert {false, 0} = Kabeam.Coverage.collect(coverage)
+    assert Enum.any?(1..1024, fn _ -> Kabeam.Coverage.collect(coverage) != {false, 0} end)
+    Toy.strict("no")
+    Kabeam.Coverage.clear(coverage)
+    assert Kabeam.Coverage.active(coverage) == []
+  end
+
+  test "what a new input does not need is left out before it is kept" do
+    padding = String.duplicate("x", 400)
+
+    for seed <- 1..5 do
+      %{corpus: corpus, execs: 2000} = fuzz(Padded, runs: 2000, seed: seed, seeds: [padding])
+      assert padding in corpus
+      assert Enum.any?(corpus, &(&1 =~ "KEY"))
+      for data <- corpus, data =~ "KEY", do: assert(byte_size(data) < 40)
+    end
+  end
+
+  test "a crash that shows up while an input is shortened is reported" do
+    padding = String.duplicate("x", 400)
+
+    # Without that, it takes about 100 runs on average.
+    execs = for seed <- 1..12, do: fuzz(Size, runs: 400, seed: seed, seeds: [padding]).execs
+    assert execs |> Enum.sort() |> Enum.at(5) < 60
+  end
+
+  test "compared values do not take the time of all other inputs" do
+    :persistent_term.put(Chain, :counters.new(1, []))
+    seed = for n <- 1..200, into: "", do: <<:erlang.phash2(n, 4_294_967_296)::32>>
+    # Enough to go on for the whole run.
+    assert %{execs: 2000, corpus: corpus} = fuzz(Chain, runs: 2000, seeds: [seed])
+    assert length(corpus) > 10
+    traced = :counters.get(:persistent_term.get(Chain), 1)
+    assert traced in 10..300
   end
 
   test "the options of a target are evaluated once, not for every input" do

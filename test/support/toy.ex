@@ -224,4 +224,25 @@ defmodule Kabeam.Toy do
   end
 
   def safe(data), do: byte_size(data)
+
+  # The size does not matter for the coverage, only for the crash.
+  def padded("xxxxxxxx" <> _ = data, crashing) do
+    if String.contains?(data, "KEY") do
+      if byte_size(data) in crashing, do: raise("size")
+      :key
+    else
+      :no
+    end
+  end
+
+  def padded(_, _), do: :no
+
+  # Each value that is put right shows another one that is wrong.
+  for n <- 0..199 do
+    def chain(unquote(n), <<crc::32, rest::binary>>) do
+      if crc == :erlang.crc32(<<unquote(n)>>), do: chain(unquote(n + 1), rest), else: :no
+    end
+  end
+
+  def chain(_, _), do: :no
 end

@@ -7,7 +7,7 @@ A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It h
 Add it to the `mix.exs` of the project you want to fuzz:
 
 ```elixir
-{:kabeam, "~> 0.4", only: [:dev, :test], runtime: false}
+{:kabeam, "~> 0.5", only: [:dev, :test], runtime: false}
 ```
 
 ```sh
@@ -169,7 +169,7 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 
 1. It reads the Erlang abstract code from the debug info of each BEAM file, inserts a counter at the start of every clause, and replaces the module in memory.
 2. String and integer literals in the code serve as a dictionary.
-3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated. Fast and small ones are mutated more often.
+3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated. Parts that they do not need for that, or for the other branches that they reach, are left out first. Fast and small ones are mutated more often.
 4. It records what the code compares, such as with `==`, `<`, `String.starts_with?/2` or `Map.get/2`, and in patterns and guards. Where one side is found in the input, it is replaced by the other. This gets past checksums and other values that are only known at runtime.
 5. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
 
@@ -198,7 +198,7 @@ mix deps.get && mix docs   # writes the documentation to doc/
 To release, set `@version` in `mix.exs`, merge that into `main`, and push a tag:
 
 ```sh
-git tag v0.4.0 && git push origin v0.4.0
+git tag v0.5.0 && git push origin v0.5.0
 ```
 
 The release workflow runs the tests and publishes to Hex. It needs no key: the package on hex.pm has a workload identity for this repository, `release.yml` and the `hex` environment. If the package requires approval, a maintainer then approves the staged release on hex.pm.
