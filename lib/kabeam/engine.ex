@@ -56,7 +56,9 @@ defmodule Kabeam.Engine do
     seed = opts[:seed] || :rand.uniform(1_000_000_000)
     :rand.seed(:exsss, seed)
 
-    instrumented(target, opts, fn coverage -> fuzz(target, opts, seed, coverage) end)
+    instrumented(target, opts, fn coverage ->
+      fuzz(target, [coverage: coverage] ++ opts, seed, coverage)
+    end)
   end
 
   defp fuzz(target, opts, seed, coverage) do
@@ -133,7 +135,9 @@ defmodule Kabeam.Engine do
 
   @doc "Shrinks a failing input. Returns `:ok` if it does not fail, or `{data, crash, path}`."
   def minimize(target, data, opts) do
-    Setup.with_setup(target, fn -> :ok end, fn ->
+    instrumented(target, opts, fn coverage ->
+      opts = [coverage: coverage] ++ opts
+
       case Setup.run(target, data, opts) do
         :ok ->
           :ok

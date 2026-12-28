@@ -298,13 +298,29 @@ defmodule Kabeam.EngineTest do
     assert ["A", "B"] = fuzz(Loops, opts).findings |> Enum.map(& &1.input) |> Enum.sort()
   end
 
-  test "a target that had not started when the time was up is the same bug" do
-    late = for _ <- 1..10, do: Kabeam.Runner.run(Loops, "CCB", timeout: 0)
+  test "a hang is identified by its loop, not by what the loop calls" do
+    coverage = Kabeam.Coverage.instrument([Toy])
 
-    for crash <- late do
-      assert {:timeout, [{Toy, :loop_b, 1}]} = Kabeam.Runner.signature(crash, [Toy])
-      assert Kabeam.Runner.format(crash) =~ "loop_b"
+    # With no time at all, the target has often not started yet.
+    for timeout <- [0, 20], {input, loop} <- [{"CCB", :loop_b}, {"D", :loop_d}], _ <- 1..4 do
+      crash = Kabeam.Runner.run(Loops, input, timeout: timeout, coverage: coverage)
+      assert {:timeout, [{Toy, ^loop, 1}]} = Kabeam.Runner.signature(crash, [Toy])
+      Kabeam.Coverage.clear(coverage)
     end
+  end
+
+  test "functions that tail call each other are told apart from others below the same caller" do
+    coverage = Kabeam.Coverage.instrument([Toy])
+
+    [e, e2, f] =
+      for input <- ["E", "Ex", "F"] do
+        crash = Kabeam.Runner.run(Loops, input, timeout: 20, coverage: coverage)
+        Kabeam.Coverage.clear(coverage)
+        Kabeam.Runner.signature(crash, [Toy])
+      end
+
+    assert Kabeam.Runner.same?(e, e2)
+    refute Kabeam.Runner.same?(e, f)
   end
 
   @tag :tmp_dir

@@ -1,15 +1,17 @@
 defmodule Kabeam.Runner do
   @moduledoc "Runs one input in its own process, with a time and a heap limit."
 
+  alias Kabeam.Coverage
+
   @tag :__kabeam_result__
 
-  # A hang is looked at this many times, this many milliseconds apart. Few samples
-  # may all be in the same function that a loop calls.
-  @samples 60
+  # A hang is looked at this many times, this many milliseconds apart.
+  @samples 50
   @sample_interval 1
 
-  # On a busy machine the target may only be starting when the time is up, so the
-  # first samples do not count.
+  # On a busy machine the target may only be starting when the time is up, or get no
+  # CPU while it is looked at. How often to wait for it, and the samples to discard.
+  @patience 200
   @warm_up 10
 
   # The VM records 8 frames by default and at most 64.
@@ -19,6 +21,9 @@ defmodule Kabeam.Runner do
   @doc """
   Returns `:ok` or `{:crash, kind, reason, stacktrace}`.
   `kind` is `:error`, `:exit`, `:throw`, `:timeout` or `:killed`.
+
+  With the option `:coverage`, a `Kabeam.Coverage`, hangs are told apart more reliably.
+  Its counters are then cleared by a hang.
   """
   def run(target, data, opts) do
     allow = Keyword.get(target.__kabeam__(), :allow, [])
@@ -30,7 +35,7 @@ defmodule Kabeam.Runner do
     after
       timeout ->
         # Where it hangs. Empty if it has just ended.
-        stacks = sample(pid)
+        {stacks, active} = observe(pid, opts[:coverage])
         Process.exit(pid, :kill)
 
         receive do
@@ -38,7 +43,7 @@ defmodule Kabeam.Runner do
             result
 
           {:DOWN, ^ref, :process, ^pid, _} ->
-            {:crash, :timeout, {timeout, stacks}, List.last(stacks, [])}
+            {:crash, :timeout, {timeout, stacks, active}, List.last(stacks, [])}
         end
     end
   end
@@ -86,13 +91,34 @@ defmodule Kabeam.Runner do
   def exited(target, reason),
     do: result(reason, Keyword.get(target.__kabeam__(), :allow, []))
 
-  defp sample(pid) do
+  # Returns stacks of the running target, and the instrumented functions that were
+  # called in the meantime.
+  defp observe(pid, coverage) do
     depth = :erlang.system_flag(:backtrace_depth, @frames)
 
     try do
-      sample(pid, @samples)
+      await_activity(pid, coverage, @patience)
+      # What ran before this belongs to the way into the loop.
+      early = sample(pid, @warm_up)
+      if coverage && early != [], do: Coverage.clear(coverage)
+      stacks = sample(pid, @samples)
+      await_activity(pid, coverage, @patience)
+
+      {if(stacks == [], do: early, else: stacks), active(coverage)}
     after
       :erlang.system_flag(:backtrace_depth, depth)
+    end
+  end
+
+  defp active(nil), do: []
+  defp active(coverage), do: Coverage.active(coverage)
+
+  defp await_activity(pid, coverage, count) do
+    # A target that waits for something will not call anything.
+    if coverage && count > 0 && Process.info(pid, :status) not in [nil, {:status, :waiting}] &&
+         active(coverage) == [] do
+      Process.sleep(@sample_interval)
+      await_activity(pid, coverage, count - 1)
     end
   end
 
@@ -101,7 +127,7 @@ defmodule Kabeam.Runner do
   defp sample(pid, count) do
     case Process.info(pid, :current_stacktrace) do
       {:current_stacktrace, stack} ->
-        if count > 1, do: Process.sleep(@sample_interval)
+        Process.sleep(@sample_interval)
         [stack | sample(pid, count - 1)]
 
       nil ->
@@ -156,45 +182,46 @@ defmodule Kabeam.Runner do
     do: {:error, exception.__struct__, location(stack, modules)}
 
   # The stack of a hang is a snapshot of running code, so lines and library frames vary.
-  def signature({:crash, :timeout, {_, stacks}, stack}, modules) do
+  def signature({:crash, :timeout, {_, stacks, active}, stack}, modules) do
     own =
-      for stack <- settled(stacks) do
+      for stack <- stacks do
         for {module, _, _, _} = frame <- Enum.reverse(stack),
             module in modules,
             do: function(frame)
       end
 
     # Without any of these functions, it was in code that is not instrumented.
-    {:timeout, own |> Enum.reject(&(&1 == [])) |> hanging() || [outermost(stack)]}
+    {:timeout, own |> Enum.reject(&(&1 == [])) |> hanging(active) || [outermost(stack)]}
   end
 
   def signature({:crash, kind, _reason, stack}, modules), do: {kind, location(stack, modules)}
-
-  defp settled(stacks) do
-    case Enum.drop(stacks, @warm_up) do
-      [] -> stacks
-      rest -> rest
-    end
-  end
 
   @doc "Whether two signatures stand for the same bug."
   def same?({:timeout, a}, {:timeout, b}), do: Enum.any?(a, &(&1 in b))
   def same?(a, b), do: a == b
 
-  # The functions to blame, given several stacks of the same hang, outermost function first.
+  # The functions to blame, given several stacks of the same hang, outermost function
+  # first, and the functions that were called while it was going on.
   #
-  # The loop is in the last function that all of them share: what it calls comes and
-  # goes. In a recursion that is an arbitrary level of it, so take all of its functions.
+  # A loop or recursion calls itself again, and what called the loop does not. So it is the
+  # outermost of the shared functions that was called. If none was, the innermost one waits
+  # or is in a library. In a recursion the level is arbitrary, so take all of its functions.
   # Another stack may miss some of them, hence `same?/2`.
-  defp hanging(stacks) do
-    shared = Enum.reduce(stacks, List.first(stacks, []), &common_prefix/2)
+  defp hanging(stacks, active) do
+    shared = Enum.reduce(stacks, List.first(stacks) || [], &common_prefix/2)
     longest = Enum.max_by(stacks, &length/1, fn -> [] end)
+    called = Enum.find_index(shared, &(&1 in active))
+    index = called || length(shared) - 1
 
-    case {recursion(longest, length(shared) - 1), shared} do
-      {[_ | _] = functions, _} -> functions
-      {[], [_ | _]} -> [List.last(shared)]
-      # Functions that tail call each other replace each other's frames.
-      {[], []} -> stacks |> Enum.flat_map(&Enum.take(&1, 1)) |> Enum.uniq() |> presence()
+    # Functions that tail call each other replace each other's frames, below the shared ones.
+    varying =
+      stacks |> Enum.flat_map(&(&1 |> Enum.drop(length(shared)) |> Enum.take(1))) |> Enum.uniq()
+
+    case recursion(longest, index) do
+      [_ | _] = functions -> functions
+      [] when called != nil -> [Enum.at(shared, called)]
+      [] when shared == [] -> presence(varying)
+      [] -> presence(Enum.filter(varying, &(&1 in active))) || [List.last(shared)]
     end
   end
 
@@ -243,12 +270,21 @@ defmodule Kabeam.Runner do
     {module, function, arity, info[:line]}
   end
 
-  defp function(frame), do: frame |> frame() |> Tuple.delete_at(3)
+  # Counts anonymous functions and comprehensions, such as `-parse/1-fun-0-`, as the
+  # function that they are written in, as `Kabeam.Coverage` does.
+  defp function(frame) do
+    {module, name, arity, _} = frame(frame)
+
+    case Regex.run(~r"\A-(?:fun\.)?(.+?)/(\d+)-", Atom.to_string(name)) do
+      [_, name, arity] -> {module, String.to_atom(name), String.to_integer(arity)}
+      nil -> {module, name, arity}
+    end
+  end
 
   @doc "Always valid UTF-8, although messages often quote the input."
   def format(crash), do: crash |> message() |> printable(<<>>)
 
-  defp message({:crash, :timeout, {ms, _}, stack}) do
+  defp message({:crash, :timeout, {ms, _, _}, stack}) do
     frames =
       stack
       |> Enum.take_while(fn {module, _, _, _} -> module != __MODULE__ end)
