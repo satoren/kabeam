@@ -56,6 +56,38 @@ defmodule Kabeam.Toy do
   defp hang_a, do: {:a, Process.sleep(:infinity)}
   defp hang_b, do: {:b, Process.sleep(:infinity)}
 
+  # Exponential in the number of "(", and a hang can be noticed in any of the functions.
+  def expression(data), do: {:expression, either(data)}
+  defp either(data), do: {:either, term(data), term(data)}
+  defp term(data), do: {:term, factor(data), factor(data)}
+  defp factor("(" <> rest), do: {:factor, expression(rest)}
+  defp factor(_), do: :no
+
+  # Two loops, each of which calls other functions, below a common caller.
+  def loops("A" <> _), do: {:a, loop_a(0)}
+  def loops("B" <> _), do: {:b, loop_b(0)}
+  def loops("C" <> rest), do: {:c, loops(rest)}
+  def loops("D" <> _), do: {:d, loop_d(0)}
+  def loops("E" <> _), do: {:e, ping(0)}
+  def loops("F" <> _), do: {:f, tick(0)}
+  def loops(_), do: :no
+
+  defp loop_a(n), do: loop_a(helper(n) + other_helper(n))
+  defp loop_b(n), do: loop_b(other_helper(n) + helper(n))
+
+  # Nearly all of the time is spent in the helper.
+  defp loop_d(n), do: loop_d(count_down(20_000) + n)
+  defp count_down(0), do: 0
+  defp count_down(n), do: count_down(n - 1)
+
+  defp ping(n), do: pong(n + 1)
+  defp pong(n), do: ping(n - 1)
+  defp tick(n), do: tock(n + 1)
+  defp tock(n), do: tick(n - 1)
+
+  defp helper(n), do: length(Enum.to_list(1..200)) + rem(n, 2)
+  defp other_helper(n), do: Enum.sum(Enum.map(1..200, &rem(&1 + n, 3)))
+
   # The same library function fails at two places.
   def two_sites("A" <> rest), do: {:a, String.to_integer(rest)}
   def two_sites("B" <> rest), do: {:b, String.to_integer(rest)}

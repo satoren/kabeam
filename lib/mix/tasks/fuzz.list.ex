@@ -15,10 +15,10 @@ defmodule Mix.Tasks.Fuzz.List do
   def run(_), do: Mix.raise("Usage: mix fuzz.list")
 
   defp print(name) do
-    [corpus, artifacts] =
-      for dir <- ["corpus", "artifacts"],
-          do: length(Kabeam.Engine.list_dir(Path.join(["fuzz", dir, name])))
+    counts =
+      for dir <- ["seeds", "corpus", "artifacts"],
+          do: "  #{dir}: #{length(Kabeam.Engine.list_dir(Path.join(["fuzz", dir, name])))}"
 
-    Mix.shell().info("#{name}  corpus: #{corpus}  artifacts: #{artifacts}")
+    Mix.shell().info("#{name}#{counts}")
   end
 end

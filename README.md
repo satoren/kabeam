@@ -30,7 +30,16 @@ end
 
 Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again.
 
-Put initial seeds in `fuzz/corpus/parser/`, under any file name.
+### Files
+
+| Path | Contents | In git? |
+|---|---|---|
+| `fuzz/parser.exs` | The target | yes |
+| `fuzz/parser.dict` | Its [dictionary](#dictionaries), optional | yes |
+| `fuzz/support/` | Code that targets share. All `.ex` and `.exs` files are compiled before the target, in any order | yes |
+| `fuzz/seeds/parser/` | Your seeds, under any file name. kabeam only reads them | yes |
+| `fuzz/corpus/parser/` | Inputs that kabeam found | as you like |
+| `fuzz/artifacts/parser/` | Failing inputs | as you like |
 
 ### Commands
 
@@ -41,8 +50,8 @@ Put initial seeds in `fuzz/corpus/parser/`, under any file name.
 | `mix fuzz.run NAME` | Fuzzes |
 | `mix fuzz.run NAME FILE_OR_DIR...` | Runs saved inputs without mutation, to reproduce a finding or as a regression test |
 | `mix fuzz.tmin NAME FILE` | Shrinks a failing input, including hangs and heap blowups |
-| `mix fuzz.cmin NAME` | **Deletes** corpus inputs that add no coverage, including hand-written seeds |
-| `mix fuzz.coverage NAME` | Shows the lines of the branches that the corpus does not reach |
+| `mix fuzz.cmin NAME` | **Deletes** files in `fuzz/corpus/NAME` that add no coverage. Seeds are kept |
+| `mix fuzz.coverage NAME` | Shows the lines of the branches that the seeds and the corpus do not reach |
 
 `mix fuzz.run NAME --jobs 4` fuzzes in four OS processes that share the corpus. The first finding stops all of them. With `--keep-going`, more than one process may report the same bug.
 
@@ -85,12 +94,21 @@ def fuzz(data) do
 end
 ```
 
+The bytes of a finding then say little. Define `describe/1` to have it printed in your terms, by `fuzz.run` and `fuzz.tmin`:
+
+```elixir
+def fuzz(data), do: data |> edits() |> MyApp.Buffer.apply_all()
+
+@impl true
+def describe(data), do: edits(data)   # a string, or any term to inspect
+```
+
 ## How it works
 
 1. It reads the Erlang abstract code from the debug info of each BEAM file, inserts a counter at the start of every clause, and replaces the module in memory.
 2. String and integer literals in the code serve as a dictionary.
-3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated.
-4. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs that cause exceptions, exits and throws are minimized first.
+3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated. Fast and small ones are mutated more often.
+4. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
 
 ## Limitations
 
@@ -99,7 +117,7 @@ end
 - `and`, `or` and conditions inside guards do not count as branches of their own.
 - A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
 - An atom leak stops the run even with `--keep-going`, because going on would fill the atom table and kill the VM.
-- Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug. For a hang, only the function in which it was found counts, so one hang can be reported for several functions.
+- Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug. For a hang, the function that loops counts, or all functions of the recursion. So two hangs in the same recursion are reported as one until the first is fixed.
 - A heap blowup leaves no stack trace, so only the first one per run is reported.
 - An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
 - The heap limit does not count large binaries, which live outside the heap.

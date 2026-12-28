@@ -65,7 +65,7 @@ defmodule Kabeam.TasksTest do
 
   test "fuzz.list", %{tmp_dir: dir} do
     seed(dir, "a", "F")
-    assert {nil, "toy  corpus: 1  artifacts: 0\n"} = mix(dir, "fuzz.list", [])
+    assert {nil, "toy  seeds: 0  corpus: 1  artifacts: 0\n"} = mix(dir, "fuzz.list", [])
   end
 
   test "fuzz.run finds a bug, and replays files and directories", %{tmp_dir: dir} do
@@ -113,6 +113,21 @@ defmodule Kabeam.TasksTest do
     assert ["a", "c", "crash", "crash2"] = Enum.sort(File.ls!(Path.join(dir, "fuzz/corpus/toy")))
   end
 
+  test "fuzz.cmin compares with the seeds and does not delete them", %{tmp_dir: dir} do
+    seeds = Path.join(dir, "fuzz/seeds/toy")
+    File.mkdir_p!(seeds)
+    for name <- ["one", "same"], do: File.write!(Path.join(seeds, name), "FU-long")
+    # Not smaller than nothing: a crash says nothing about what works.
+    File.write!(Path.join(seeds, "crash"), <<"FUZ", 255>>)
+    seed(dir, "covered", "FU")
+    seed(dir, "third", "FUZ")
+
+    assert {nil, out} = mix(dir, "fuzz.cmin", ["toy"])
+    assert out =~ "2 -> 1 inputs"
+    assert ["third"] = File.ls!(Path.join(dir, "fuzz/corpus/toy"))
+    assert ["crash", "one", "same"] = Enum.sort(File.ls!(seeds))
+  end
+
   test "fuzz.cmin does not trust the coverage of a hang", %{tmp_dir: dir} do
     # Both take the same branches, and the hang is the smaller file.
     target(dir, ~S|slow(String.trim_trailing(data, "-"))|)
@@ -123,7 +138,45 @@ defmodule Kabeam.TasksTest do
     assert ["hang", "works"] = Enum.sort(File.ls!(Path.join(dir, "fuzz/corpus/toy")))
   end
 
-  test "fuzz.tmin shrinks a hang, which fuzz.run does not", %{tmp_dir: dir} do
+  test "fuzz/support is compiled in any order, and describe/1 is printed", %{tmp_dir: dir} do
+    File.mkdir_p!(Path.join(dir, "fuzz/support/deep"))
+
+    File.write!(Path.join(dir, "fuzz/support/a.ex"), """
+    defmodule Fuzz.SupportA do
+      require Fuzz.SupportB
+      def text(data), do: Fuzz.SupportB.wrap(data)
+    end
+    """)
+
+    File.write!(Path.join(dir, "fuzz/support/deep/b.exs"), """
+    defmodule Fuzz.SupportB do
+      defmacro wrap(data), do: quote(do: "decoded: " <> unquote(data))
+    end
+    """)
+
+    File.write!(Path.join(dir, "fuzz/toy.exs"), """
+    defmodule Fuzz.Toy do
+      use Kabeam.Target, instrument: [Kabeam.Toy]
+      def fuzz(data), do: Kabeam.Toy.two_sites(data)
+      def describe(data), do: Fuzz.SupportA.text(data)
+    end
+    """)
+
+    File.write!(Path.join(dir, "input"), "A123x")
+    assert {{:shutdown, 1}, out} = mix(dir, "fuzz.run", ["toy", "input"])
+    assert out =~ "decoded: A123x"
+
+    assert {nil, out} = mix(dir, "fuzz.tmin", ["toy", "input"])
+    assert out =~ "decoded: A\n"
+
+    File.write!(Path.join(dir, "fuzz/support/a.ex"), "defmodule Fuzz.SupportA do")
+
+    capture_io(:stderr, fn ->
+      assert_raise Mix.Error, ~r"fuzz/support", fn -> mix(dir, "fuzz.run", ["toy", "input"]) end
+    end)
+  end
+
+  test "fuzz.tmin shrinks a hang", %{tmp_dir: dir} do
     target(dir, "hang(data)")
     File.write!(Path.join(dir, "input"), "xabcdefgh")
 
@@ -146,6 +199,16 @@ defmodule Kabeam.TasksTest do
     assert out =~ "missed second/1: line #{line}\n"
     assert out =~ "missed magic/1: line "
     refute out =~ "__info__"
+  end
+
+  test "fuzz.coverage works with seeds only", %{tmp_dir: dir} do
+    assert_raise Mix.Error, ~r/no inputs/, fn -> mix(dir, "fuzz.coverage", ["toy"]) end
+
+    File.mkdir_p!(Path.join(dir, "fuzz/seeds/toy"))
+    File.write!(Path.join(dir, "fuzz/seeds/toy/a"), "FU")
+    File.rm_rf!(Path.join(dir, "fuzz/corpus"))
+    assert {nil, out} = mix(dir, "fuzz.coverage", ["toy"])
+    assert out =~ "missed second/1"
   end
 
   defp line_of(text) do

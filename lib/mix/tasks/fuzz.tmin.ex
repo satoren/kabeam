@@ -6,9 +6,9 @@ defmodule Mix.Tasks.Fuzz.Tmin do
       mix fuzz.tmin NAME INPUT_FILE [--timeout MS] [--memory MB]
 
   The result is saved next to the other artifacts; INPUT_FILE is not changed.
-  `mix fuzz.run` already does this for exceptions, exits and throws, but not for
-  hangs and memory blowups. For a hang, every attempt that still hangs takes the
-  whole timeout, so a small `--timeout` helps.
+  `mix fuzz.run` already does this, but only for a limited time, which hangs and
+  memory blowups often exceed. For a hang, every attempt that still hangs takes
+  the whole timeout, so a small `--timeout` helps.
   """
 
   use Mix.Task
@@ -21,8 +21,11 @@ defmodule Mix.Tasks.Fuzz.Tmin do
         data = File.read!(input)
 
         case Kabeam.Engine.minimize(target, data, opts ++ defaults) do
-          :ok -> Mix.raise("#{input} does not fail")
-          {smaller, crash, path} -> report(data, smaller, crash, path)
+          :ok ->
+            Mix.raise("#{input} does not fail")
+
+          {smaller, crash, path} ->
+            report(data, smaller, crash, path, Kabeam.Runner.describe(target, smaller, opts))
         end
 
       _ ->
@@ -30,9 +33,10 @@ defmodule Mix.Tasks.Fuzz.Tmin do
     end
   end
 
-  defp report(data, smaller, crash, path) do
+  defp report(data, smaller, crash, path, description) do
     Mix.shell().info(Kabeam.Runner.format(crash))
     Mix.shell().info("#{byte_size(data)} -> #{byte_size(smaller)} bytes: #{inspect(smaller)}")
+    if description, do: Mix.shell().info(description)
     Mix.shell().info("saved: #{path}")
   end
 end

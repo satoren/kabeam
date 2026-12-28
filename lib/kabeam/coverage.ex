@@ -112,6 +112,14 @@ defmodule Kabeam.Coverage do
     Enum.each(1..(blocks * @block), &:counters.put(counters, &1, 0))
   end
 
+  @doc "The functions, as `{module, function, arity}`, that have run since the counters were cleared."
+  def active(%__MODULE__{counters: counters, sites: sites}) do
+    for {{module, name, arity, _}, id} <- Enum.with_index(sites, 1),
+        :counters.get(counters, slot(id)) != 0,
+        uniq: true,
+        do: {module, name, arity}
+  end
+
   @doc "Every branch as `{{module, function, arity, line}, reached?}`."
   def branches(%__MODULE__{seen: seen, sites: sites}) do
     for {site, id} <- Enum.with_index(sites, 1), do: {site, :atomics.get(seen, slot(id)) != 0}

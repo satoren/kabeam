@@ -13,6 +13,15 @@ defmodule Kabeam.Target do
   with `start_link`. If an input crashes that server, it is reported and `setup/0`
   runs again, so it must be able to run more than once.
 
+  An optional `describe/1` shows what an input means to the target. It is called
+  when an input is reported, and matters most when `fuzz/1` turns the bytes into
+  something else. A string is printed as it is, anything else with `inspect/2`:
+
+      def fuzz(data), do: data |> edits() |> Enum.reduce(MyApp.Buffer.new(), &MyApp.Buffer.apply/2)
+
+      @impl true
+      def describe(data), do: edits(data)
+
   Options:
 
     * `:instrument` - modules whose branches guide the fuzzer.
@@ -22,7 +31,8 @@ defmodule Kabeam.Target do
 
   @callback fuzz(data :: binary) :: any
   @callback setup() :: any
-  @optional_callbacks setup: 0
+  @callback describe(data :: binary) :: String.t() | term
+  @optional_callbacks setup: 0, describe: 1
 
   defmacro __using__(opts) do
     quote do

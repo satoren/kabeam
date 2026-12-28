@@ -1,7 +1,7 @@
 defmodule Mix.Tasks.Fuzz.Coverage do
   @shortdoc "Shows what a corpus does not reach"
   @moduledoc """
-  Runs `fuzz/corpus/NAME` once and lists the branches it never took.
+  Runs `fuzz/seeds/NAME` and `fuzz/corpus/NAME` once and lists the branches it never took.
 
       mix fuzz.coverage NAME [--timeout MS] [--memory MB]
 
@@ -16,7 +16,9 @@ defmodule Mix.Tasks.Fuzz.Coverage do
     case Kabeam.CLI.parse!(argv) do
       {opts, [name]} ->
         {target, defaults} = Kabeam.CLI.load(name)
-        files = Kabeam.CLI.files([defaults[:corpus_dir]])
+        dirs = [defaults[:seeds_dir], defaults[:corpus_dir]]
+        files = Enum.flat_map(dirs, &Kabeam.Engine.list_dir/1)
+        if files == [], do: Mix.raise("no inputs in #{Enum.join(dirs, " or ")}")
 
         target
         |> Kabeam.Engine.coverage(files, opts ++ defaults)

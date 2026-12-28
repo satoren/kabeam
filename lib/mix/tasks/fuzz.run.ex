@@ -5,7 +5,10 @@ defmodule Mix.Tasks.Fuzz.Run do
 
       mix fuzz.run NAME [options]
       mix fuzz.run NAME fuzz/artifacts/NAME/error-0123456789abcdef
-      mix fuzz.run NAME fuzz/corpus/NAME fuzz/artifacts/NAME
+      mix fuzz.run NAME fuzz/seeds/NAME fuzz/corpus/NAME fuzz/artifacts/NAME
+
+  Fuzzing starts from `fuzz/seeds/NAME`, which is only read, and `fuzz/corpus/NAME`,
+  where new inputs are saved. Files in `fuzz/support/` are compiled first.
 
   Given files or directories, each input runs once without mutation. Use this to
   check a fix, or as a regression test in CI.
@@ -103,13 +106,17 @@ defmodule Mix.Tasks.Fuzz.Run do
   end
 
   defp fails?(target, input, opts) do
-    case Kabeam.Setup.run(target, File.read!(input), opts) do
+    data = File.read!(input)
+
+    case Kabeam.Setup.run(target, data, opts) do
       :ok ->
         Mix.shell().info("OK: #{input}")
         false
 
       crash ->
         Mix.shell().error("FAILED: #{input}\n#{Kabeam.Runner.format(crash)}")
+        description = Kabeam.Runner.describe(target, data, opts)
+        if description, do: Mix.shell().error(description)
         true
     end
   end

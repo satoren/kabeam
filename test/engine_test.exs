@@ -75,6 +75,56 @@ defmodule Kabeam.EngineTest do
     def fuzz(data), do: Toy.hangs(data)
   end
 
+  defmodule Expression do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.expression(data)
+  end
+
+  defmodule Loops do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.loops(data)
+  end
+
+  defmodule Described do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.two_sites(data)
+    def describe("A" <> _), do: [{:insert, 1}, :undo]
+    def describe("B" <> _), do: "text " <> <<255>>
+  end
+
+  defmodule BadDescribe do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.two_sites(data)
+    def describe("A" <> _), do: raise("oops")
+    def describe("B" <> _), do: Process.sleep(:infinity)
+  end
+
+  defmodule Uneven do
+    use Kabeam.Target
+
+    def fuzz(<<"slow", _::binary>> = data) do
+      :counters.add(:persistent_term.get(__MODULE__), 1, 1)
+      Process.sleep(5)
+      Toy.nested(data)
+    end
+
+    def fuzz(data), do: Toy.magic(data)
+  end
+
+  # Slow, and fails only when it runs again.
+  defmodule Flaky do
+    use Kabeam.Target
+    def fuzz(""), do: :ok
+
+    def fuzz(data) do
+      Process.sleep(5)
+      Toy.nested(data)
+      counter = :persistent_term.get(__MODULE__)
+      :counters.add(counter, 1, 1)
+      if :counters.get(counter, 1) == 2, do: raise("second run")
+    end
+  end
+
   defmodule Quote do
     use Kabeam.Target
     def fuzz(<<255, _::binary>> = data), do: raise("bad input: " <> data)
@@ -233,6 +283,112 @@ defmodule Kabeam.EngineTest do
     opts = [keep_going: true, timeout: 30, seeds: ["A", "B", "Bx", "C", "Cx", "D"], runs: 7]
     findings = fuzz(Hangs, opts).findings
     assert ["A", "B", "C", "D"] = findings |> Enum.map(& &1.input) |> Enum.sort()
+  end
+
+  test "a hang in a recursion is one bug, wherever it is noticed" do
+    seeds = for n <- 14..24, do: String.duplicate("(", n)
+    opts = [keep_going: true, timeout: 20, seeds: seeds, runs: 12, max_time: 20]
+    assert [%{kind: :timeout}] = fuzz(Expression, opts).findings
+  end
+
+  test "two loops are two bugs, whatever they were calling" do
+    seeds = for _ <- 1..3, loop <- ["A", "B", "CA", "CB", "CCA", "CCB"], do: loop
+    seeds = seeds |> Enum.with_index() |> Enum.map(fn {loop, n} -> loop <> "#{n}" end)
+    opts = [keep_going: true, timeout: 20, seeds: seeds, runs: 19, max_time: 20]
+    assert ["A", "B"] = fuzz(Loops, opts).findings |> Enum.map(& &1.input) |> Enum.sort()
+  end
+
+  test "a hang is identified by its loop, not by what the loop calls" do
+    coverage = Kabeam.Coverage.instrument([Toy])
+
+    # With no time at all, the target has often not started yet.
+    for timeout <- [0, 20], {input, loop} <- [{"CCB", :loop_b}, {"D", :loop_d}], _ <- 1..4 do
+      crash = Kabeam.Runner.run(Loops, input, timeout: timeout, coverage: coverage)
+      assert {:timeout, [{Toy, ^loop, 1}]} = Kabeam.Runner.signature(crash, [Toy])
+      Kabeam.Coverage.clear(coverage)
+    end
+  end
+
+  test "functions that tail call each other are told apart from others below the same caller" do
+    coverage = Kabeam.Coverage.instrument([Toy])
+
+    [e, e2, f] =
+      for input <- ["E", "Ex", "F"] do
+        crash = Kabeam.Runner.run(Loops, input, timeout: 20, coverage: coverage)
+        Kabeam.Coverage.clear(coverage)
+        Kabeam.Runner.signature(crash, [Toy])
+      end
+
+    assert Kabeam.Runner.same?(e, e2)
+    refute Kabeam.Runner.same?(e, f)
+  end
+
+  @tag :tmp_dir
+  test "a hang is minimized, or the command to do so is printed", %{tmp_dir: dir} do
+    opts = [
+      quiet: false,
+      name: "hang",
+      artifact_dir: dir,
+      seeds: ["x" <> String.duplicate("y", 40)]
+    ]
+
+    out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert %{findings: [%{input: "x"}]} = fuzz(Hang, [timeout: 30] ++ opts)
+      end)
+
+    refute out =~ "fuzz.tmin"
+
+    out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert %{findings: [%{path: path}]} = fuzz(Hang, [timeout: 600, max_time: 1] ++ opts)
+        send(self(), {:path, path})
+      end)
+
+    assert_received {:path, path}
+    assert out =~ "mix fuzz.tmin hang #{path} --timeout 600\n"
+  end
+
+  test "describe/1 explains a finding" do
+    out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        fuzz(Described, quiet: false, keep_going: true, seeds: ["A", "B"], runs: 3)
+      end)
+
+    assert out =~ "[{:insert, 1}, :undo]"
+    assert out =~ ~S(text \xFF)
+  end
+
+  test "describe/1 may fail or hang" do
+    options = [keep_going: true, seeds: ["A", "B"], runs: 3, timeout: 50]
+    findings = fuzz(BadDescribe, options).findings |> Enum.sort_by(& &1.input)
+    assert [%{description: failed}, %{description: "(describe/1 timed out)"}] = findings
+    assert failed =~ "oops"
+  end
+
+  test "slow inputs are mutated less often" do
+    counter = :counters.new(1, [])
+    :persistent_term.put(Uneven, counter)
+    assert %{corpus: [_, _ | _]} = fuzz(Uneven, seeds: ["slow", "fast"], runs: 1_000)
+    # It would be about a quarter without weights.
+    assert :counters.get(counter, 1) < 150
+  end
+
+  test "a crash while a slow input is measured again is reported" do
+    :persistent_term.put(Flaky, :counters.new(1, []))
+    assert %{findings: [%{input: "FU", message: message}]} = fuzz(Flaky, seeds: ["FU"], runs: 2)
+    assert message =~ "second run"
+  end
+
+  @tag :tmp_dir
+  test "seeds are used, but not copied to the corpus", %{tmp_dir: dir} do
+    [seeds, corpus] = for name <- ["seeds", "corpus"], do: Path.join(dir, name)
+    File.mkdir_p!(seeds)
+    File.write!(Path.join(seeds, "mine"), "FU")
+    result = fuzz(Nested, seeds_dir: seeds, corpus_dir: corpus, runs: 2)
+    assert "FU" in result.corpus
+    assert File.ls!(seeds) == ["mine"]
+    refute File.exists?(corpus)
   end
 
   test "a message that is not valid UTF-8 can be printed" do

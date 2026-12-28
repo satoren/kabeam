@@ -12,7 +12,15 @@ defmodule Kabeam.Engine do
   @atom_leak_runs 20
 
   # Limit for minimizing one finding, in milliseconds. `minimize/3` has none.
+  # Every attempt that still hangs takes the whole timeout, so do not insist.
   @shrink_time 60_000
+  @slow_shrink_time 20_000
+
+  # Faster inputs are not preferred any further, in microseconds. Below this the
+  # measurement is mostly noise, which would make every run with the same `:seed` differ.
+  @fast 500
+  # Nor are inputs that are smaller than about this, in bytes.
+  @small 256
 
   defstruct [
     :target,
@@ -30,12 +38,14 @@ defmodule Kabeam.Engine do
     findings: %{}
   ]
 
+  # `corpus` maps 0, 1, 2... to `{data, sum of the weights up to and including this one}`.
+
   @doc """
   Fuzzes `target` until a limit or the first finding is reached.
 
-  Options: `:modules` (required), `:seeds`, `:corpus_dir`, `:artifact_dir`,
+  Options: `:modules` (required), `:seeds`, `:seeds_dir` (only read), `:corpus_dir`, `:artifact_dir`,
   `:dict` (extra tokens), `:runs`, `:max_time` (seconds), `:max_len`, `:timeout` (ms), `:memory` (MB),
-  `:keep_going`, `:seed`, `:quiet`.
+  `:keep_going`, `:seed`, `:quiet`, `:name` (of the target, for messages).
 
   Several OS processes may use the same `:corpus_dir`: each one picks up the
   inputs that the others save.
@@ -46,7 +56,9 @@ defmodule Kabeam.Engine do
     seed = opts[:seed] || :rand.uniform(1_000_000_000)
     :rand.seed(:exsss, seed)
 
-    instrumented(target, opts, fn coverage -> fuzz(target, opts, seed, coverage) end)
+    instrumented(target, opts, fn coverage ->
+      fuzz(target, [coverage: coverage] ++ opts, seed, coverage)
+    end)
   end
 
   defp fuzz(target, opts, seed, coverage) do
@@ -68,10 +80,10 @@ defmodule Kabeam.Engine do
         do: log(state, "skipped #{inspect(module)}: #{inspect(reason, limit: 5)}")
 
     {state, saved} = new_files(state)
-    state = execute_all(state, Enum.uniq(["" | opts[:seeds] || []] ++ saved))
+    state = execute_all(state, Enum.uniq(["" | opts[:seeds] || []] ++ seeds(opts) ++ saved))
 
     # Always keep something to mutate, even if no seed hit instrumented code.
-    state = if state.corpus == %{}, do: %{state | corpus: %{0 => ""}}, else: state
+    state = if state.corpus == %{}, do: remember(state, "", 0), else: state
     state = loop(state)
     log(state, status(state))
 
@@ -79,29 +91,34 @@ defmodule Kabeam.Engine do
       execs: state.execs,
       edges: state.edges,
       total_edges: coverage.size,
-      corpus: Map.values(state.corpus),
+      corpus: for({_, {data, _}} <- state.corpus, do: data),
       findings: Map.values(state.findings)
     }
   end
 
-  @doc "Returns the `files` that add no coverage to the others. Smaller files are preferred."
+  @doc """
+  Returns the `files` that add no coverage to the others and to `:seeds_dir`.
+  Smaller files are preferred.
+  """
   def redundant(target, files, opts) do
     instrumented(target, opts, fn coverage ->
+      for data <- seeds(opts), do: covers_more?(coverage, Setup.run(target, data, opts))
+
       files
       |> Enum.sort_by(&{File.stat!(&1).size, &1})
-      |> Enum.filter(fn file ->
-        case Setup.run(target, File.read!(file), opts) do
-          :ok ->
-            {new?, _} = Coverage.collect(coverage)
-            not new?
-
-          # Kept, but it must not make a working input look redundant.
-          _crash ->
-            Coverage.clear(coverage)
-            false
-        end
+      |> Enum.reject(fn file ->
+        result = Setup.run(target, File.read!(file), opts)
+        covers_more?(coverage, result) or result != :ok
       end)
     end)
+  end
+
+  defp covers_more?(coverage, :ok), do: coverage |> Coverage.collect() |> elem(0)
+
+  # A crash must not make a working input look redundant.
+  defp covers_more?(coverage, _crash) do
+    Coverage.clear(coverage)
+    false
   end
 
   @doc "Runs `files` and returns `[{{module, function, arity, line}, reached?}]`, one per branch."
@@ -118,7 +135,9 @@ defmodule Kabeam.Engine do
 
   @doc "Shrinks a failing input. Returns `:ok` if it does not fail, or `{data, crash, path}`."
   def minimize(target, data, opts) do
-    Setup.with_setup(target, fn -> :ok end, fn ->
+    instrumented(target, opts, fn coverage ->
+      opts = [coverage: coverage] ++ opts
+
       case Setup.run(target, data, opts) do
         :ok ->
           :ok
@@ -136,8 +155,10 @@ defmodule Kabeam.Engine do
     Setup.with_setup(target, fn -> Coverage.clear(coverage) end, fn -> fun.(coverage) end)
   end
 
+  # These inputs are on disk already, so they are not saved again.
   defp execute_all(state, inputs),
-    do: Enum.reduce_while(inputs, state, fn data, state -> continue(execute(state, data)) end)
+    do:
+      Enum.reduce_while(inputs, state, fn data, state -> continue(execute(state, data, false)) end)
 
   defp continue(state), do: if(stop?(state), do: {:halt, state}, else: {:cont, state})
 
@@ -147,7 +168,7 @@ defmodule Kabeam.Engine do
     else
       max_len = state.opts[:max_len] || 4096
       data = Mutator.mutate(pick(state.corpus), any(state.corpus), state.dict, max_len)
-      state |> execute(data) |> tick() |> loop()
+      state |> execute(data, true) |> tick() |> loop()
     end
   end
 
@@ -164,17 +185,36 @@ defmodule Kabeam.Engine do
   # Half of the time prefer the newest quarter: that is the current frontier.
   defp pick(corpus) do
     size = map_size(corpus)
-
-    if :rand.uniform(2) == 1,
-      do: Map.fetch!(corpus, size - :rand.uniform(max(div(size, 4), 1))),
-      else: any(corpus)
+    first = if :rand.uniform(2) == 1, do: size - max(div(size, 4), 1), else: 0
+    skipped = sum(corpus, first - 1)
+    search(corpus, skipped + :rand.uniform() * (sum(corpus, size - 1) - skipped), first, size - 1)
   end
 
-  defp any(corpus), do: Map.fetch!(corpus, :rand.uniform(map_size(corpus)) - 1)
+  # The first input whose sum exceeds `at`.
+  defp search(corpus, _at, index, index), do: corpus |> Map.fetch!(index) |> elem(0)
 
-  defp execute(state, data) do
+  defp search(corpus, at, low, high) do
+    middle = div(low + high, 2)
+
+    if sum(corpus, middle) > at,
+      do: search(corpus, at, low, middle),
+      else: search(corpus, at, middle + 1, high)
+  end
+
+  defp sum(_corpus, -1), do: 0.0
+  defp sum(corpus, index), do: corpus |> Map.fetch!(index) |> elem(1)
+
+  # Mutations of a slow input are slow as well, so each input gets about the same time
+  # instead of the same number of runs. In a large input, a mutation rarely hits a byte
+  # that matters.
+  defp weight(data, time), do: 1.0 / (max(time, @fast) * (@small + byte_size(data)))
+
+  defp any(corpus),
+    do: corpus |> Map.fetch!(:rand.uniform(map_size(corpus)) - 1) |> elem(0)
+
+  defp execute(state, data, save?) do
     atoms = :erlang.system_info(:atom_count)
-    result = Setup.run(state.target, data, state.opts)
+    {time, result} = :timer.tc(fn -> Setup.run(state.target, data, state.opts) end)
     new_atoms = :erlang.system_info(:atom_count) - atoms
     {new?, edges} = collect(state.coverage, result)
 
@@ -189,13 +229,13 @@ defmodule Kabeam.Engine do
     state =
       case result do
         :ok ->
-          if new?, do: keep(state, data), else: state
+          if new?, do: keep(state, data, time, save?), else: state
 
         crash ->
           state = found(state, data, crash)
           # Its coverage now counts as seen, so it must stay available for mutation.
           # Not written to disk: a crashing seed would end the next session at once.
-          if new?, do: remember(state, data), else: state
+          if new?, do: remember(state, data, time), else: state
       end
 
     if new_atoms > 0 and state.atoms >= @atom_leak_atoms and state.atom_runs >= @atom_leak_runs,
@@ -212,24 +252,47 @@ defmodule Kabeam.Engine do
 
   defp collect(coverage, _result), do: Coverage.collect(coverage)
 
-  defp keep(state, data) do
-    path = write(state.opts[:corpus_dir], "", data)
-    remember(%{state | files: MapSet.put(state.files, path)}, data)
+  defp keep(state, data, time, save?) do
+    state =
+      if save? do
+        path = write(state.opts[:corpus_dir], "", data)
+        %{state | files: MapSet.put(state.files, path)}
+      else
+        state
+      end
+
+    {state, time} = measure(state, data, time)
+    remember(state, data, time)
   end
 
-  defp remember(state, data),
-    do: %{state | corpus: Map.put(state.corpus, map_size(state.corpus), data)}
+  # The first run may have loaded modules or waited for the CPU. That must not
+  # count against the input for the rest of the session.
+  defp measure(state, _data, time) when time <= @fast, do: {state, time}
+
+  defp measure(state, data, time) do
+    {again, result} = :timer.tc(fn -> Setup.run(state.target, data, state.opts) end)
+    Coverage.clear(state.coverage)
+    state = if result == :ok, do: state, else: found(state, data, result)
+    {state, min(time, again)}
+  end
+
+  defp remember(%{corpus: corpus} = state, data, time) do
+    size = map_size(corpus)
+    %{state | corpus: Map.put(corpus, size, {data, sum(corpus, size - 1) + weight(data, time)})}
+  end
 
   ## Findings
 
   defp found(state, data, crash) do
     signature = Runner.signature(crash, state.opts[:modules])
 
-    if Map.has_key?(state.findings, signature) do
+    if Enum.any?(Map.keys(state.findings), &Runner.same?(&1, signature)) do
       state
     else
-      {data, crash} = minimize_finding(state, data, crash)
-      add_finding(state, signature, elem(crash, 1), data, Runner.format(crash))
+      {data, crash, done?} = minimize_finding(state, data, crash)
+      state = add_finding(state, signature, elem(crash, 1), data, Runner.format(crash))
+      unless done?, do: log(state, hint(state, signature))
+      state
     end
   end
 
@@ -247,41 +310,51 @@ defmodule Kabeam.Engine do
 
   defp add_finding(state, signature, kind, data, message) do
     path = write(state.opts[:artifact_dir], "#{kind}-", data)
-    finding = %{kind: kind, input: data, path: path, message: message}
+    description = Runner.describe(state.target, data, state.opts)
+    Coverage.clear(state.coverage)
+
+    finding = %{kind: kind, input: data, path: path, message: message, description: description}
 
     log(state, "\nFOUND #{kind} after #{state.execs} runs\n#{message}")
     log(state, "input (#{byte_size(data)} bytes): #{inspect(data, limit: 200)}")
+    if description, do: log(state, description)
     if path, do: log(state, "saved: #{path}\n")
 
     %{state | findings: Map.put(state.findings, signature, finding)}
   end
 
-  # Retrying hangs and memory blowups would take too long.
-  defp minimize_finding(_state, data, {:crash, kind, _, _} = crash)
-       when kind in [:timeout, :killed],
-       do: {data, crash}
+  # The command that goes on where `minimize_finding/3` ran out of time.
+  defp hint(state, signature) do
+    limits =
+      for {key, value} <- Keyword.take(state.opts, [:timeout, :memory]), do: " --#{key} #{value}"
 
+    case {state.opts[:name], state.findings[signature].path} do
+      {name, path} when name == nil or path == nil -> "not fully minimized: out of time"
+      {name, path} -> "not fully minimized, to continue: mix fuzz.tmin #{name} #{path}#{limits}\n"
+    end
+  end
+
+  # Returns whether it had enough time, too.
   defp minimize_finding(state, data, crash) do
     # Save it first: the user, `--jobs` or a dying VM can end the process at any time.
-    {original, created?} = save(state.opts[:artifact_dir], "#{elem(crash, 1)}-", data)
-    if original, do: log(state, "\ncrash saved: #{original}, minimizing...")
+    kind = elem(crash, 1)
+    {original, created?} = save(state.opts[:artifact_dir], "#{kind}-", data)
+    if original, do: log(state, "\n#{kind} saved: #{original}, minimizing...")
 
-    deadline = System.monotonic_time(:millisecond) + @shrink_time
+    time = if kind in [:timeout, :killed], do: @slow_shrink_time, else: @shrink_time
+    deadline = System.monotonic_time(:millisecond) + time
     max_time = state.opts[:max_time]
     deadline = if max_time, do: min(deadline, state.started + max_time * 1000), else: deadline
 
     {smaller, crash} = shrink(state.target, data, crash, state.opts, deadline)
     Coverage.clear(state.coverage)
 
-    if System.monotonic_time(:millisecond) >= deadline,
-      do: log(state, "out of time for minimizing, `mix fuzz.tmin` can continue")
-
     if smaller != data do
       write(state.opts[:artifact_dir], "#{elem(crash, 1)}-", smaller)
       if created?, do: File.rm(original)
     end
 
-    {smaller, crash}
+    {smaller, crash, System.monotonic_time(:millisecond) < deadline}
   end
 
   # Returns the crash of the smaller input: its message can differ from the first one.
@@ -292,7 +365,7 @@ defmodule Kabeam.Engine do
     retry = fn candidate ->
       with true <- System.monotonic_time(:millisecond) < deadline,
            {:crash, _, _, _} = crash <- Setup.run(target, candidate, opts),
-           true <- Runner.signature(crash, opts[:modules]) == signature,
+           true <- crash |> Runner.signature(opts[:modules]) |> Runner.same?(signature),
            do: {candidate, crash},
            else: (_ -> nil)
     end
@@ -318,6 +391,10 @@ defmodule Kabeam.Engine do
   end
 
   ## Files and output
+
+  defp seeds(opts) do
+    if dir = opts[:seeds_dir], do: dir |> list_dir() |> Enum.map(&File.read!/1), else: []
+  end
 
   # The contents of corpus files not seen before.
   defp new_files(state) do
