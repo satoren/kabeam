@@ -7,7 +7,7 @@ A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It h
 Add it to the `mix.exs` of the project you want to fuzz:
 
 ```elixir
-{:kabeam, "~> 0.3", only: [:dev, :test], runtime: false}
+{:kabeam, "~> 0.4", only: [:dev, :test], runtime: false}
 ```
 
 ```sh
@@ -39,7 +39,7 @@ Start servers or applications that the code needs in an optional `setup/0`. If a
 | `fuzz/support/` | Code that targets share. All `.ex` and `.exs` files are compiled before the target, in any order | yes |
 | `fuzz/seeds/parser/` | Your seeds, under any file name. kabeam only reads them | yes |
 | `fuzz/corpus/parser/` | Inputs that kabeam found | as you like |
-| `fuzz/artifacts/parser/` | Failing inputs | as you like |
+| `fuzz/artifacts/parser/` | Failing inputs | yes, with [regression tests](#regression-tests) |
 
 ### Commands
 
@@ -56,6 +56,20 @@ Start servers or applications that the code needs in an optional `setup/0`. If a
 `mix fuzz.run NAME --jobs 4` fuzzes in four OS processes that share the corpus. The first finding stops all of them. With `--keep-going`, they go on, and only the first process that finds a bug minimizes and reports it.
 
 See `mix help fuzz.run` and so on for the options.
+
+### Regression tests
+
+To replay the saved inputs of all targets in `mix test`, add one test file:
+
+```elixir
+# test/fuzz_test.exs
+defmodule MyApp.FuzzTest do
+  use ExUnit.Case
+  use Kabeam.Replay
+end
+```
+
+It runs the files in `fuzz/seeds/` and `fuzz/artifacts/`, so commit the artifacts of the bugs that you find. The test fails until the bug is fixed, and again if it comes back. See `Kabeam.Replay` for options, such as `timeout: 100`.
 
 ### Erlang
 
@@ -108,12 +122,14 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 1. It reads the Erlang abstract code from the debug info of each BEAM file, inserts a counter at the start of every clause, and replaces the module in memory.
 2. String and integer literals in the code serve as a dictionary.
 3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated. Fast and small ones are mutated more often.
-4. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
+4. It records what the code compares, such as with `==`, `<`, `String.starts_with?/2` or `Map.get/2`. Where one side is found in the input, it is replaced by the other. This gets past checksums and other values that are only known at runtime.
+5. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
 
 ## Limitations
 
 - Modules of kernel, stdlib and compiler are not instrumented, because the VM refuses to replace them.
 - One process runs one input at a time. `--jobs N` uses several OS processes.
+- Comparisons in patterns and guards are not recorded. Only their literals are used, from the dictionary.
 - `and`, `or` and conditions inside guards do not count as branches of their own.
 - A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
 - An atom leak stops the run even with `--keep-going`, because going on would fill the atom table and kill the VM.
@@ -134,7 +150,7 @@ mix deps.get && mix docs   # writes the documentation to doc/
 To release, set `@version` in `mix.exs`, merge that into `main`, and push a tag:
 
 ```sh
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
 The release workflow runs the tests and publishes to Hex. It needs no key: the package on hex.pm has a workload identity for this repository, `release.yml` and the `hex` environment. If the package requires approval, a maintainer then approves the staged release on hex.pm.

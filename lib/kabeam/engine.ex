@@ -1,7 +1,7 @@
 defmodule Kabeam.Engine do
   @moduledoc "The fuzzing loop: pick, mutate, run, keep what reaches new behaviour."
 
-  alias Kabeam.{Coverage, Known, Mutator, Runner, Setup}
+  alias Kabeam.{Compare, Coverage, Known, Mutator, Runner, Setup}
 
   # How often to print the status and to look for inputs of other processes.
   @tick 2_000
@@ -22,6 +22,11 @@ defmodule Kabeam.Engine do
   # Nor are inputs that are smaller than about this, in bytes.
   @small 256
 
+  # Runs that try the compared values of one input, and how often, in 1 out of this many,
+  # to do that with another input.
+  @compare_runs 32
+  @compare_again 64
+
   defstruct [
     :target,
     :coverage,
@@ -32,6 +37,7 @@ defmodule Kabeam.Engine do
     :known,
     files: MapSet.new(),
     corpus: %{},
+    fresh: [],
     execs: 0,
     edges: 0,
     atoms: 0,
@@ -40,6 +46,7 @@ defmodule Kabeam.Engine do
   ]
 
   # `corpus` maps 0, 1, 2... to `{data, sum of the weights up to and including this one}`.
+  # `fresh` has the inputs found by this process whose comparisons were not looked at yet.
 
   @doc """
   Fuzzes `target` until a limit or the first finding is reached.
@@ -168,14 +175,50 @@ defmodule Kabeam.Engine do
   defp continue(state), do: if(stop?(state), do: {:halt, state}, else: {:cont, state})
 
   defp loop(state) do
-    if stop?(state) do
-      state
-    else
-      max_len = state.opts[:max_len] || 4096
-      data = Mutator.mutate(pick(state.corpus), any(state.corpus), state.dict, max_len)
-      state |> execute(data, true) |> tick() |> loop()
+    cond do
+      stop?(state) ->
+        state
+
+      state.fresh != [] ->
+        [data | fresh] = state.fresh
+        %{state | fresh: fresh} |> solve(data) |> loop()
+
+      :rand.uniform(@compare_again) == 1 ->
+        # A mutation behind a checksum makes it wrong, so mutated inputs need this as well.
+        data = if :rand.uniform(2) == 1, do: pick(state.corpus), else: mutated(state)
+        state |> solve(data) |> loop()
+
+      true ->
+        state |> execute(mutated(state), true) |> tick() |> loop()
     end
   end
+
+  defp mutated(state),
+    do: Mutator.mutate(pick(state.corpus), any(state.corpus), state.dict, max_len(state))
+
+  # Replaces values in `data` by those that the target compares them with.
+  defp solve(state, data) do
+    {result, pairs} = Compare.trace(fn -> Setup.run(state.target, data, state.opts) end)
+    Coverage.clear(state.coverage)
+    state = %{state | execs: state.execs + 1}
+
+    # Recording takes time, so a timeout may be our fault.
+    state =
+      case result do
+        {:crash, kind, _, _} when kind not in [:timeout, :killed] -> found(state, data, result)
+        _ -> state
+      end
+
+    data
+    |> Compare.candidates(pairs, @compare_runs, max_len(state))
+    |> Enum.reduce_while(state, fn candidate, state ->
+      if stop?(state),
+        do: {:halt, state},
+        else: {:cont, state |> execute(candidate, true) |> tick()}
+    end)
+  end
+
+  defp max_len(state), do: state.opts[:max_len] || 4096
 
   defp stop?(state) do
     opts = state.opts
@@ -230,6 +273,8 @@ defmodule Kabeam.Engine do
         atoms: state.atoms + new_atoms,
         atom_runs: state.atom_runs + if(new_atoms > 0, do: 1, else: 0)
     }
+
+    state = if new? and save?, do: %{state | fresh: [data | state.fresh]}, else: state
 
     state =
       case result do
