@@ -22,14 +22,14 @@ defmodule Mix.Tasks.Fuzz.Run do
 
     * `--max-time SECONDS`, `--runs N` - when to stop (default: first finding)
     * `--timeout MS` - limit per input (default 1000)
-    * `--memory MB` - memory limit per input (default 256). Large binaries count from
-      OTP 27 on
+    * `--memory MB` - memory limit per input (default 256), for each process that it starts.
+      Large binaries count from OTP 27 on
     * `--max-len BYTES` - largest generated input (default 4096)
     * `--seed N` - random seed
     * `--all` - fuzz all targets
     * `--jobs N` - fuzz in N processes that share the corpus (default 1)
     * `--dict FILE` - extra tokens, see `Kabeam.Dictionary` (default: `fuzz/NAME.dict`, if present)
-    * `--keep-going` - do not stop at the first finding (an atom leak always stops)
+    * `--keep-going` - do not stop at the first finding (a leak of atoms or processes always stops)
 
   With `--jobs`, `--runs` is the total of all processes. Only the first process that
   finds a bug minimizes and reports it.
@@ -137,7 +137,7 @@ defmodule Mix.Tasks.Fuzz.Run do
     {target, _} = Kabeam.CLI.load(name)
 
     failed =
-      Kabeam.Setup.with_setup(target, fn -> :ok end, fn ->
+      Kabeam.Setup.with_setup(target, opts, fn -> :ok end, fn ->
         Enum.count(inputs, &fails?(target, &1, opts))
       end)
 

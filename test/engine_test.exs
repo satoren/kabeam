@@ -59,7 +59,7 @@ defmodule Kabeam.EngineTest do
 
     def fuzz(data) do
       if Kabeam.Compare.tracing?(), do: :counters.add(:persistent_term.get(__MODULE__), 1, 1)
-      ToyChain.chain(0, data)
+      ToyChain.start(data)
     end
   end
 
@@ -217,6 +217,42 @@ defmodule Kabeam.EngineTest do
     def fuzz(data), do: Kabeam.BusyServer.handle(data, 50)
   end
 
+  defmodule BigTask do
+    use Kabeam.Target
+    def fuzz("B" <> _), do: Task.await(Task.async(fn -> length(Enum.to_list(1..5_000_000)) end))
+    def fuzz(data), do: Toy.safe(data)
+  end
+
+  defmodule BigSetup do
+    use Kabeam.Target
+    def setup, do: Agent.start_link(fn -> Enum.to_list(1..5_000_000) end, name: __MODULE__)
+    def fuzz("stop"), do: Process.sleep(:infinity)
+    def fuzz(_data), do: Agent.get(__MODULE__, &hd/1)
+  end
+
+  defmodule Processes do
+    use Kabeam.Target
+
+    def fuzz(data) do
+      Toy.safe(data)
+      parent = Process.whereis(Kabeam.EngineTest)
+
+      spawn(fn ->
+        ref = Process.monitor(parent)
+        receive do: ({:DOWN, ^ref, _, _, _} -> :ok)
+      end)
+    end
+  end
+
+  defmodule ShortProcesses do
+    use Kabeam.Target
+
+    def fuzz(data) do
+      Toy.safe(data)
+      for _ <- 1..20, do: spawn(fn -> Process.sleep(300) end)
+    end
+  end
+
   defmodule ExistingAtom do
     use Kabeam.Target
     def fuzz(data), do: Toy.existing_atom(data)
@@ -288,6 +324,30 @@ defmodule Kabeam.EngineTest do
 
   test "atom leaks are reported" do
     assert %{findings: [%{kind: :atom_leak}]} = fuzz(Atoms, runs: 200_000)
+  end
+
+  test "a process leak stops the run even with keep_going" do
+    # What is left ends with this process.
+    {pid, ref} = spawn_monitor(fn -> Process.sleep(:infinity) end)
+    Process.register(pid, __MODULE__)
+
+    assert %{findings: [finding], execs: execs} = fuzz(Processes, runs: 50_000, keep_going: true)
+    assert %{kind: :process_leak, message: message} = finding
+    assert message =~ "processes are left"
+    assert execs < 20_000
+
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, _, _, _}
+  end
+
+  test "processes that end by themselves are not a leak" do
+    assert %{findings: []} = fuzz(ShortProcesses, runs: 2_000)
+  end
+
+  test "the memory limit counts for processes that the target starts" do
+    default = :erlang.system_info(:max_heap_size)
+    assert %{findings: [%{kind: :killed}]} = fuzz(BigTask, seeds: ["B"], memory: 32)
+    assert :erlang.system_info(:max_heap_size) == default
   end
 
   test "correct code has no findings" do
@@ -523,7 +583,7 @@ defmodule Kabeam.EngineTest do
     test "a server that hangs does not let other inputs hang" do
       for target <- [WithBusyServer, WithSupervisor, WithCallTimeout] do
         results =
-          Kabeam.Setup.with_setup(target, fn -> :ok end, fn ->
+          Kabeam.Setup.with_setup(target, [], fn -> :ok end, fn ->
             for data <- ["a", "H", "a", "H", "a"],
                 do: Kabeam.Setup.run(target, data, timeout: 200)
           end)
@@ -531,6 +591,16 @@ defmodule Kabeam.EngineTest do
         assert [:ok, {:crash, _, _, _}, :ok, {:crash, _, _, _}, :ok] = results
         assert Process.whereis(Kabeam.BusyServer) == nil
       end
+    end
+
+    test "the memory limit does not count for what setup starts" do
+      results =
+        Kabeam.Setup.with_setup(BigSetup, [memory: 32], fn -> :ok end, fn ->
+          for data <- ["a", "stop", "a"],
+              do: Kabeam.Setup.run(BigSetup, data, timeout: 200, memory: 32)
+        end)
+
+      assert [:ok, {:crash, :timeout, _, _}, :ok] = results
     end
 
     test "a hang of a server is minimized to what causes it" do
@@ -583,19 +653,22 @@ defmodule Kabeam.EngineTest do
   test "a crash that shows up while an input is shortened is reported" do
     padding = String.duplicate("x", 400)
 
-    # Without that, it takes about 100 runs on average.
-    execs = for seed <- 1..12, do: fuzz(Size, runs: 400, seed: seed, seeds: [padding]).execs
-    assert execs |> Enum.sort() |> Enum.at(5) < 60
+    # The median is about 75 runs, and 170 without that.
+    execs = for seed <- 1..25, do: fuzz(Size, runs: 400, seed: seed, seeds: [padding]).execs
+    assert execs |> Enum.sort() |> Enum.at(12) < 120
   end
 
   test "compared values do not take the time of all other inputs" do
     :persistent_term.put(Chain, :counters.new(1, []))
     seed = for n <- 1..200, into: "", do: <<:erlang.phash2(n, 4_294_967_296)::32>>
     # Enough to go on for the whole run.
-    assert %{execs: 2000, corpus: corpus} = fuzz(Chain, modules: [ToyChain], runs: 2000, seeds: [seed])
-    assert length(corpus) > 10
+    assert %{execs: 2000, corpus: corpus} =
+             fuzz(Chain, modules: [ToyChain], runs: 2000, seeds: [seed])
+
+    # Without a limit, all 200 values are put right, which takes about 400 traced runs.
+    assert length(corpus) < 100
     traced = :counters.get(:persistent_term.get(Chain), 1)
-    assert traced in 10..300
+    assert traced in 2..100
   end
 
   test "the options of a target are evaluated once, not for every input" do

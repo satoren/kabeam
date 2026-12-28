@@ -62,7 +62,7 @@ defmodule Kabeam.CLI do
   def files(paths) do
     Enum.flat_map(paths, fn path ->
       cond do
-        File.dir?(path) -> Kabeam.Engine.list_dir(path)
+        File.dir?(path) -> Kabeam.Files.list(path)
         File.regular?(path) -> [path]
         true -> Mix.raise("#{path} not found")
       end

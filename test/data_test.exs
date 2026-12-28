@@ -32,7 +32,7 @@ defmodule Kabeam.DataTest do
 
   test "string is always valid UTF-8" do
     for _ <- 1..500 do
-      {string, _} = Data.string(:crypto.strong_rand_bytes(40), 40)
+      {string, _} = Data.string(:rand.bytes(40), 40)
       assert String.valid?(string)
     end
   end

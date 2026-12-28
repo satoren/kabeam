@@ -175,7 +175,7 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 2. String and integer literals in the code, and atoms that it matches or compares with, serve as a dictionary.
 3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated. Parts that they do not need for that, or for the other branches that they reach, are left out first. Fast and small ones are mutated more often.
 4. It records what the code compares, such as with `==`, `<`, `String.starts_with?/2` or `Map.get/2`, and in patterns and guards. Where one side is found in the input, it is replaced by the other. This gets past checksums and other values that are only known at runtime.
-5. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
+5. It detects exceptions, exits, throws, hangs, heap blowups, and leaks of atoms and processes, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
 
 ## Limitations
 
@@ -184,14 +184,16 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 - Comparisons in the patterns and guards of `fn`, `receive`, `try` and comprehensions are not recorded. Only their literals are used, from the dictionary.
 - `and`, `or` and conditions inside guards do not count as branches of their own.
 - A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
-- An atom leak stops the run even with `--keep-going`, because going on would fill the atom table and kill the VM.
+- A leak of atoms or processes stops the run even with `--keep-going`, because going on would fill a table of the VM and kill it.
 - Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug. For a hang, the function that loops counts, or all functions of the recursion. So two hangs in the same recursion are reported as one until the first is fixed.
 - A heap blowup leaves no stack trace, so only the first one per run is reported, also with `--jobs`.
 - An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
+- A process leak is reported when 10,000 processes that the target started are left. Fewer are not reported.
+- The memory limit counts for each process on its own, also for those that the target starts, but not for what `setup/0` starts. If one that is not linked to the target exceeds it, it is killed without a finding.
 - Before OTP 27, the memory limit does not count large binaries, which live outside the heap.
 - A crash in another process started by the target is only detected if that process is linked.
 - After a hang, only what is linked to `setup/0` is started again. An application that it started may still be busy, and let other inputs hang as well.
-- One input is not enough to reproduce an atom leak, so replaying it prints `OK`.
+- One input is not enough to reproduce a leak, so replaying it prints `OK`.
 
 ## Development
 
@@ -200,7 +202,7 @@ mix test
 mix deps.get && mix docs   # writes the documentation to doc/
 ```
 
-To release, set `@version` in `mix.exs`, merge that into `main`, and push a tag:
+To release, set `@version` in `mix.exs`, name the version in `CHANGELOG.md`, merge that into `main`, and push a tag:
 
 ```sh
 git tag v0.5.0 && git push origin v0.5.0

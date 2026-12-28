@@ -16,14 +16,21 @@ defmodule Kabeam.Setup do
   @doc """
   Calls `setup/0`, if the target has it, then `fun`. Inside `fun`, use `run/3`
   instead of `Kabeam.Runner.run/3`. `after_setup` follows every call of `setup/0`.
+
+  The option `:memory` also limits every process that starts in the meantime, as the
+  target may start some. Only `setup/0` and what it starts are left out.
   """
-  def with_setup(target, after_setup, fun) do
+  def with_setup(target, opts, after_setup, fun) do
     allow = Runner.allowed(target)
     put(start(%__MODULE__{target: target, allow: allow, after_setup: after_setup}))
+    # A process does not inherit the limit of the one that starts it. This is the default
+    # for the whole VM, and too slow to set for every input.
+    default = :erlang.system_flag(:max_heap_size, Runner.heap_limit(opts))
 
     try do
       fun.()
     after
+      :erlang.system_flag(:max_heap_size, default)
       stop(Process.delete(__MODULE__))
     end
   end
@@ -34,7 +41,7 @@ defmodule Kabeam.Setup do
   """
   def run(target, data, opts) do
     state = Process.get(__MODULE__)
-    state = if state.pid, do: state, else: put(start(state))
+    state = if state.pid, do: state, else: put(restart(state))
     result = Runner.run(target, data, [allow: state.allow] ++ opts)
 
     if is_pid(state.pid) and unfinished?(result) do
@@ -68,6 +75,16 @@ defmodule Kabeam.Setup do
   defp put(state) do
     Process.put(__MODULE__, state)
     state
+  end
+
+  defp restart(state) do
+    limit = :erlang.system_flag(:max_heap_size, 0)
+
+    try do
+      start(state)
+    after
+      :erlang.system_flag(:max_heap_size, limit)
+    end
   end
 
   defp start(%{target: target} = state) do

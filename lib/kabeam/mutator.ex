@@ -27,16 +27,19 @@ defmodule Kabeam.Mutator do
   defp step(data, other, dict) do
     size = byte_size(data)
 
-    case :rand.uniform(9) do
-      1 -> flip_bit(data, size)
-      2 -> overwrite(data, <<random_byte()>>)
-      3 -> insert(data, random_bytes())
-      4 -> delete(data, size)
-      5 -> insert(data, slice(data))
-      6 -> insert(data, token(dict))
-      7 -> overwrite(data, token(dict))
-      8 -> insert(data, pick(@interesting))
-      9 -> splice(data, other)
+    # The last ones matter less often, and must not take many runs from the others.
+    case :rand.uniform(20) do
+      n when n in [1, 2] -> flip_bit(data, size)
+      n when n in [3, 4] -> overwrite(data, <<random_byte()>>)
+      n when n in [5, 6] -> insert(data, random_bytes())
+      n when n in [7, 8] -> delete(data, size)
+      n when n in [9, 10] -> insert(data, slice(data))
+      n when n in [11, 12] -> insert(data, token(dict))
+      n when n in [13, 14] -> overwrite(data, token(dict))
+      n when n in [15, 16] -> insert(data, pick(@interesting))
+      n when n in [17, 18] -> splice(data, other)
+      19 -> if :rand.uniform(2) == 1, do: add(data, size), else: change_number(data)
+      20 -> insert(data, repeat(slice(data)))
     end
   end
 
@@ -61,9 +64,61 @@ defmodule Kabeam.Mutator do
 
   defp delete(data, size) do
     at = :rand.uniform(size) - 1
-    len = :rand.uniform(min(size - at, 32))
+    # Mostly short, but a long input must be able to lose a large part as well.
+    max = if :rand.uniform(4) == 1, do: size - at, else: min(size - at, 32)
+    len = :rand.uniform(max)
     {head, rest} = :erlang.split_binary(data, at)
     <<head::binary, binary_part(rest, len, byte_size(rest) - len)::binary>>
+  end
+
+  # Changes a binary integer by up to 16, such as a length.
+  defp add(data, size) do
+    bytes = Enum.random(for n <- [1, 2, 4], n <= size, do: n)
+    bits = bytes * 8
+    at = :rand.uniform(size - bytes + 1) - 1
+    delta = if :rand.uniform(2) == 1, do: :rand.uniform(16), else: -:rand.uniform(16)
+    {head, rest} = :erlang.split_binary(data, at)
+
+    if :rand.uniform(2) == 1 do
+      <<n::size(bits), tail::binary>> = rest
+      <<head::binary, n + delta::size(bits), tail::binary>>
+    else
+      <<n::size(bits)-little, tail::binary>> = rest
+      <<head::binary, n + delta::size(bits)-little, tail::binary>>
+    end
+  end
+
+  # Changes a number that is written in digits. Longer ones are changed in parts.
+  defp change_number(data) do
+    case Regex.run(~r/[0-9]{1,20}/, data,
+           return: :index,
+           offset: :rand.uniform(byte_size(data)) - 1
+         ) do
+      [{at, len}] ->
+        <<head::binary-size(at), digits::binary-size(len), tail::binary>> = data
+        n = String.to_integer(digits)
+
+        changed =
+          case :rand.uniform(6) do
+            1 -> n + 1
+            2 -> n - 1
+            3 -> n * 2
+            4 -> div(n, 2)
+            5 -> -n
+            6 -> :rand.uniform(1 <<< :rand.uniform(64))
+          end
+
+        <<head::binary, Integer.to_string(changed)::binary, tail::binary>>
+
+      nil ->
+        overwrite(data, <<random_byte()>>)
+    end
+  end
+
+  # Reaches deep recursions, and code that is slow for long inputs.
+  defp repeat(bytes) do
+    bytes = binary_part(bytes, 0, min(byte_size(bytes), :rand.uniform(16)))
+    :binary.copy(bytes, 1 <<< :rand.uniform(8))
   end
 
   defp splice(data, other) do
