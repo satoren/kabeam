@@ -21,14 +21,21 @@ defmodule Kabeam.Jobs do
     File.rm_rf!(dir)
     File.mkdir_p!(dir)
 
-    ports =
-      for {args, number} <- Enum.with_index(list_of_args, 1), into: %{} do
-        {open(mix, args, dir), number}
-      end
+    # Telling a worker to stop that is just exiting closes its port with :epipe, which
+    # would kill this process. `loop/3` handles it instead.
+    trap_exit? = Process.flag(:trap_exit, true)
 
-    failed? = loop(ports, keep_going?, false)
-    File.rm_rf!(dir)
-    failed?
+    try do
+      ports =
+        for {args, number} <- Enum.with_index(list_of_args, 1), into: %{} do
+          {open(mix, args, dir), number}
+        end
+
+      loop(ports, keep_going?, false)
+    after
+      Process.flag(:trap_exit, trap_exit?)
+      File.rm_rf!(dir)
+    end
   end
 
   @doc "In a worker: the directory for the signatures of findings. Otherwise nil."
@@ -72,6 +79,10 @@ defmodule Kabeam.Jobs do
         if status > 1, do: IO.puts("[#{number}] ** worker died with status #{status}")
         if status > 0 and not keep_going?, do: Enum.each(Map.keys(ports), &stop/1)
         loop(ports, keep_going?, failed? or status > 0)
+
+      # Without an exit status before it: the worker was gone when it was told to stop.
+      {:EXIT, port, _reason} when is_map_key(ports, port) ->
+        loop(Map.delete(ports, port), keep_going?, failed?)
     end
   end
 

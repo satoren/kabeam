@@ -83,6 +83,29 @@ defmodule Kabeam.JobsTest do
     assert Enum.sort(runs) == [333, 333, 334]
   end
 
+  test "a worker that is just exiting when it is told to stop", %{dir: dir, tmp_dir: tmp_dir} do
+    # Worker 2 no longer reads when worker 1 fails, so telling it to stop gives EPIPE.
+    fake = Path.join(tmp_dir, "mix")
+
+    File.write!(fake, """
+    #!/bin/sh
+    if [ "$1" = 1 ]; then sleep 1; exit 1; fi
+    exec 0<&-
+    sleep 2
+    """)
+
+    File.chmod!(fake, 0o755)
+
+    code = """
+    System.put_env("PATH", #{inspect(tmp_dir)} <> ":" <> System.get_env("PATH"))
+    IO.inspect(Kabeam.Jobs.run([["1"], ["2"]], false), label: "failed")
+    """
+
+    assert {out, 0} = mix(dir, ["run", "-e", code])
+    assert out =~ "failed: true"
+    assert Path.wildcard(Path.join(dir, "_build/dev/kabeam/*")) == []
+  end
+
   test "a VM that dies is reported", %{dir: dir} do
     assert {out, 1} = mix(dir, ["fuzz.run", "halt", "--jobs", "2", "--seed", "1"])
     assert out =~ "worker died with status 3"
