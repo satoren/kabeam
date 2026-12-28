@@ -71,16 +71,28 @@ defmodule Kabeam.CLI do
 
   defp modules(target, path) do
     case Keyword.fetch(target.__kabeam__(), :instrument) do
-      {:ok, modules} -> check_exist(modules, path)
-      :error -> app_modules()
+      {:ok, entries} ->
+        entries |> check_exist(path) |> Enum.flat_map(&expand(&1, path)) |> Enum.uniq()
+
+      :error ->
+        app_modules()
     end
   end
 
+  defp expand({:app, app}, path) do
+    Application.load(app)
+
+    Application.spec(app, :modules) ||
+      Mix.raise("#{path}: no such application in :instrument: #{inspect(app)}")
+  end
+
+  defp expand(module, _path), do: [module]
+
   # Skipping a misspelled or renamed module would look like a clean run without findings.
-  defp check_exist(modules, path) do
-    case Enum.filter(modules, &(:code.which(&1) == :non_existing)) do
+  defp check_exist(entries, path) do
+    case Enum.filter(entries, &(is_atom(&1) and :code.which(&1) == :non_existing)) do
       [] ->
-        modules
+        entries
 
       missing ->
         names = Enum.map_join(missing, ", ", &inspect/1)

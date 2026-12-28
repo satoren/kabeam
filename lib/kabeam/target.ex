@@ -25,6 +25,8 @@ defmodule Kabeam.Target do
   Options:
 
     * `:instrument` - modules whose branches guide the fuzzer.
+      `{:app, name}` stands for every module of an application, such as a dependency:
+      `[{:app, :my_app}, {:app, :jason}]`.
       Defaults to every module of the current Mix application. It is an error if one
       does not exist. One that cannot be instrumented is reported as skipped.
     * `:allow` - exception modules that are expected and not reported.

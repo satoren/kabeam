@@ -8,12 +8,12 @@ defmodule Kabeam.Jobs do
   @env "KABEAM_WORKER"
 
   @doc """
-  Runs one worker per element of `list_of_args` and prefixes their output.
+  Runs one worker per `{label, args}` and prefixes its output with the label.
 
   Unless `keep_going?`, the first worker that fails stops the others.
   Returns whether any of them failed.
   """
-  def run(list_of_args, keep_going?) do
+  def run(workers, keep_going?) do
     mix = System.find_executable("mix") || Mix.raise("--jobs needs `mix` in the PATH")
 
     # Only for this run: a bug that comes back after a fix must be reported again.
@@ -27,9 +27,7 @@ defmodule Kabeam.Jobs do
 
     try do
       ports =
-        for {args, number} <- Enum.with_index(list_of_args, 1), into: %{} do
-          {open(mix, args, dir), number}
-        end
+        for {label, args} <- workers, into: %{}, do: {open(mix, args, dir), label}
 
       loop(ports, keep_going?, false)
     after
@@ -74,9 +72,9 @@ defmodule Kabeam.Jobs do
         loop(ports, keep_going?, failed?)
 
       {port, {:exit_status, status}} when is_map_key(ports, port) ->
-        {number, ports} = Map.pop!(ports, port)
+        {label, ports} = Map.pop!(ports, port)
         # 1 is a finding, which the worker has already reported.
-        if status > 1, do: IO.puts("[#{number}] ** worker died with status #{status}")
+        if status > 1, do: IO.puts("[#{label}] ** worker died with status #{status}")
         if status > 0 and not keep_going?, do: Enum.each(Map.keys(ports), &stop/1)
         loop(ports, keep_going?, failed? or status > 0)
 

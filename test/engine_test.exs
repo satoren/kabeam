@@ -125,6 +125,12 @@ defmodule Kabeam.EngineTest do
     end
   end
 
+  defmodule LargeBinary do
+    use Kabeam.Target
+    def fuzz("x" <> _), do: "x" |> :binary.copy(100_000_000) |> byte_size()
+    def fuzz(data), do: Toy.safe(data)
+  end
+
   defmodule Quote do
     use Kabeam.Target
     def fuzz(<<255, _::binary>> = data), do: raise("bad input: " <> data)
@@ -498,6 +504,13 @@ defmodule Kabeam.EngineTest do
   test "the message belongs to the minimized input" do
     assert %{findings: [%{input: "A", message: message}]} = fuzz(TwoSites, seeds: ["Axyz"])
     assert message =~ ~s|binary_to_integer("")|
+  end
+
+  if String.to_integer(System.otp_release()) >= 27 do
+    test "large binaries count for the memory limit" do
+      assert %{findings: [%{kind: :killed}]} = fuzz(LargeBinary, seeds: ["x"], memory: 32)
+      assert %{findings: []} = fuzz(LargeBinary, seeds: ["x"], memory: 256, runs: 5)
+    end
   end
 
   test "modules in a sticky directory are skipped" do
