@@ -28,6 +28,11 @@ defmodule Kabeam.TasksTest do
     """)
   end
 
+  defp instrument(dir, modules) do
+    path = Path.join(dir, "fuzz/toy.exs")
+    File.write!(path, path |> File.read!() |> String.replace("[Kabeam.Toy]", modules))
+  end
+
   defp seed(dir, name, data), do: File.write!(Path.join([dir, "fuzz/corpus/toy", name]), data)
 
   # Returns the exit reason (nil if the task returned) and everything it printed.
@@ -82,6 +87,34 @@ defmodule Kabeam.TasksTest do
     assert out =~ ", 1 failed"
 
     assert_raise Mix.Error, ~r/nope not found/, fn -> mix(dir, "fuzz.run", ["toy", "nope"]) end
+  end
+
+  test "a module in :instrument that does not exist is an error", %{tmp_dir: dir} do
+    instrument(dir, "[Kabeam.Toy, Kabeam.Nope, :nope]")
+    File.write!(Path.join(dir, "input"), "a")
+
+    for {task, args} <- [
+          {"fuzz.run", ["--runs", "10"]},
+          {"fuzz.run", ["--runs", "10", "--jobs", "2"]},
+          {"fuzz.run", ["input"]},
+          {"fuzz.tmin", ["input"]},
+          {"fuzz.cmin", []},
+          {"fuzz.coverage", []}
+        ] do
+      assert_raise Mix.Error, ~r"fuzz/toy.exs: .*: Kabeam.Nope, :nope$", fn ->
+        mix(dir, task, ["toy" | args])
+      end
+    end
+  end
+
+  test "a module that cannot be instrumented is reported at the start and the end", %{
+    tmp_dir: dir
+  } do
+    instrument(dir, "[Kabeam.Toy, :lists]")
+    assert {nil, out} = mix(dir, "fuzz.run", ["toy", "--runs", "1"])
+    skipped = "skipped :lists: :sticky_directory\n"
+    assert [_, _, last] = String.split(out, skipped)
+    assert last =~ ~r/^#1 cov: .*\n$/
   end
 
   test "fuzz.run reads fuzz/NAME.dict, or --dict", %{tmp_dir: dir} do

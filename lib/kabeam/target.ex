@@ -25,7 +25,8 @@ defmodule Kabeam.Target do
   Options:
 
     * `:instrument` - modules whose branches guide the fuzzer.
-      Defaults to every module of the current Mix application.
+      Defaults to every module of the current Mix application. It is an error if one
+      does not exist. One that cannot be instrumented is reported as skipped.
     * `:allow` - exception modules that are expected and not reported.
   """
 

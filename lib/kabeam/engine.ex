@@ -76,8 +76,7 @@ defmodule Kabeam.Engine do
 
     log(state, "seed=#{seed} branches=#{coverage.size} dict=#{length(dict)}")
 
-    for {module, reason} <- coverage.skipped,
-        do: log(state, "skipped #{inspect(module)}: #{inspect(reason, limit: 5)}")
+    log_skipped(state)
 
     {state, saved} = new_files(state)
     state = execute_all(state, Enum.uniq(["" | opts[:seeds] || []] ++ seeds(opts) ++ saved))
@@ -85,6 +84,8 @@ defmodule Kabeam.Engine do
     # Always keep something to mutate, even if no seed hit instrumented code.
     state = if state.corpus == %{}, do: remember(state, "", 0), else: state
     state = loop(state)
+    # Again, as the first time has long scrolled away.
+    log_skipped(state)
     log(state, status(state))
 
     %{
@@ -440,6 +441,11 @@ defmodule Kabeam.Engine do
     else
       state
     end
+  end
+
+  defp log_skipped(state) do
+    for {module, reason} <- state.coverage.skipped,
+        do: log(state, "skipped #{inspect(module)}: #{inspect(reason, limit: 5)}")
   end
 
   defp status(state) do

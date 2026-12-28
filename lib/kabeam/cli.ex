@@ -28,7 +28,7 @@ defmodule Kabeam.CLI do
 
     {target,
      [
-       modules: Keyword.get_lazy(target.__kabeam__(), :instrument, &app_modules/0),
+       modules: modules(target, path),
        name: name,
        seeds_dir: Path.join(["fuzz", "seeds", name]),
        corpus_dir: Path.join(["fuzz", "corpus", name]),
@@ -54,6 +54,25 @@ defmodule Kabeam.CLI do
         true -> Mix.raise("#{path} not found")
       end
     end)
+  end
+
+  defp modules(target, path) do
+    case Keyword.fetch(target.__kabeam__(), :instrument) do
+      {:ok, modules} -> check_exist(modules, path)
+      :error -> app_modules()
+    end
+  end
+
+  # Skipping a misspelled or renamed module would look like a clean run without findings.
+  defp check_exist(modules, path) do
+    case Enum.filter(modules, &(:code.which(&1) == :non_existing)) do
+      [] ->
+        modules
+
+      missing ->
+        names = Enum.map_join(missing, ", ", &inspect/1)
+        Mix.raise("#{path}: no such module in :instrument: #{names}")
+    end
   end
 
   defp app_modules do
