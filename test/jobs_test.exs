@@ -53,6 +53,13 @@ defmodule Kabeam.JobsTest do
     {:ok, dir: dir}
   end
 
+  # A worker that is told to stop while it minimizes leaves the original input behind, so
+  # what one test finds must not count in the next one.
+  setup %{dir: dir} do
+    for name <- ["seeds", "corpus", "artifacts"], do: File.rm_rf!(Path.join([dir, "fuzz", name]))
+    :ok
+  end
+
   defp mix(dir, args),
     do: System.cmd("mix", args, cd: dir, env: [{"MIX_ENV", "dev"}], stderr_to_stdout: true)
 
