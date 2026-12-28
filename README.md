@@ -170,14 +170,14 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 1. It reads the Erlang abstract code from the debug info of each BEAM file, inserts a counter at the start of every clause, and replaces the module in memory.
 2. String and integer literals in the code serve as a dictionary.
 3. Inputs that reach a new branch, or run one a very different number of times, are kept in the corpus and mutated. Fast and small ones are mutated more often.
-4. It records what the code compares, such as with `==`, `<`, `String.starts_with?/2` or `Map.get/2`. Where one side is found in the input, it is replaced by the other. This gets past checksums and other values that are only known at runtime.
+4. It records what the code compares, such as with `==`, `<`, `String.starts_with?/2` or `Map.get/2`, and in patterns and guards. Where one side is found in the input, it is replaced by the other. This gets past checksums and other values that are only known at runtime.
 5. It detects exceptions, exits, throws, hangs, heap blowups and atom leaks, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
 
 ## Limitations
 
 - Modules of kernel, stdlib and compiler are not instrumented, because the VM refuses to replace them.
 - One process runs one input at a time. `--jobs N` uses several OS processes.
-- Comparisons in patterns and guards are not recorded. Only their literals are used, from the dictionary.
+- Comparisons in the patterns and guards of `fn`, `receive`, `try` and comprehensions are not recorded. Only their literals are used, from the dictionary.
 - `and`, `or` and conditions inside guards do not count as branches of their own.
 - A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
 - An atom leak stops the run even with `--keep-going`, because going on would fill the atom table and kill the VM.

@@ -16,6 +16,8 @@ defmodule Kabeam.Compare do
   @pairs_per_site 32
   # Keys or elements that one lookup is compared with.
   @elements 64
+  # How often to record the patterns and guards of a function or `case` per run.
+  @groups 64
   # Longer values, in bytes, are not recorded.
   @max_size 1024
 
@@ -92,7 +94,18 @@ defmodule Kabeam.Compare do
     :ok
   end
 
-  defp tracing?, do: :atomics.get(:persistent_term.get(@key), 1) == 1
+  # Whether to record a group of clauses. That takes longer than a single comparison, so
+  # not every time in a loop.
+  @doc false
+  def probe?({_, _} = site) do
+    tracing?() and
+      :ets.update_counter(__MODULE__, {:group, site}, 1, {{:group, site}, 0}) <= @groups
+  catch
+    :error, _ -> false
+  end
+
+  @doc false
+  def tracing?, do: :atomics.get(:persistent_term.get(@key), 1) == 1
 
   # A process that outlives its run may still get here when the table is gone.
   defp record(kind, site, left, right) do

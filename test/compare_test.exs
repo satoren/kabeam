@@ -14,6 +14,11 @@ defmodule Kabeam.CompareTest do
     def fuzz(data), do: Toy.secrets(data)
   end
 
+  defmodule Pattern do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.pattern(data)
+  end
+
   defp fuzz(target),
     do: Engine.run(target, modules: [Toy], seed: 1, runs: 100_000, quiet: true)
 
@@ -30,7 +35,28 @@ defmodule Kabeam.CompareTest do
     assert message =~ "secrets"
   end
 
+  test "guards, pinned variables and literals at a position are solved" do
+    assert %{findings: [%{message: message, input: input}]} = fuzz(Pattern)
+    assert message =~ "pattern"
+    assert <<crc::32, size::16, body::binary>> = input
+    assert size == byte_size(body)
+    assert crc == :erlang.crc32(body)
+  end
+
   describe "instrumented code" do
+    test "matches the same, and fails the same" do
+      values =
+        [nil, 1, 501, "", "ab", "abc", "abx", "x", <<1, 2, "x">>, <<1, ?x, "tail">>] ++
+          [[1, 1], [1, 2], [], {1, 2}, %{"key" => "value", 1 => 5}, %{k: 1}, <<1::3>>]
+
+      {:module, _} = reload(Toy)
+      run = fn -> for a <- values, b <- values, do: Toy.matches(a, b) end
+      expected = run.()
+      Coverage.instrument([Toy])
+      assert expected == run.()
+      assert {^expected, [_ | _]} = Compare.trace(run)
+    end
+
     test "returns the same, with and without recording" do
       Code.ensure_loaded!(Toy)
       pairs = [{1, 1}, {1, 1.0}, {1, 2}, {"ab", "a"}, {"a", "ab"}, {:a, nil}, {~c"a", "a"}]
@@ -43,6 +69,24 @@ defmodule Kabeam.CompareTest do
 
       assert {^expected, [_ | _]} =
                Compare.trace(fn -> for {a, b} <- pairs, do: Toy.comparisons(a, b) end)
+    end
+
+    test "records patterns and guards" do
+      Coverage.instrument([Toy])
+      pairs = fn a, b -> pairs(fn -> Toy.matches(a, b) end) end
+
+      assert {:equal, "one", "two"} in pairs.("one", "two")
+      # The start of a binary, a binary behind another part, and a repeated variable.
+      assert {:equal, "a", "ab"} in pairs.("a", "")
+      assert {:equal, "liat", "tail"} in pairs.("", <<1, "xliat">>)
+      assert {:equal, 5678, 1234} in pairs.([1234, 5678], 0)
+      # Map keys and values, and a guard on a value.
+      assert {:equal, "key", "other"} in pairs.(%{"other" => 1}, 0)
+      assert {:equal, "eulav", "value"} in pairs.(%{"key" => "eulav", 1 => 2}, 1)
+      assert {:equal, 1234, 5678} in pairs.(%{k: 1234}, 5678)
+      # Clauses of functions, also if none matches.
+      assert {:equal, 0x0304, 0x0102} in pairs.(<<3, 4>>, 0)
+      assert {:order, 400, 500} in pairs.(400, 400)
     end
 
     test "evaluates arguments once and in order" do
