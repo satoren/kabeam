@@ -7,7 +7,7 @@ A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It h
 Add it to the `mix.exs` of the project you want to fuzz:
 
 ```elixir
-{:kabeam, "~> 0.3", only: [:dev, :test], runtime: false}
+{:kabeam, "~> 0.4", only: [:dev, :test], runtime: false}
 ```
 
 ```sh
@@ -150,7 +150,7 @@ mix deps.get && mix docs   # writes the documentation to doc/
 To release, set `@version` in `mix.exs`, merge that into `main`, and push a tag:
 
 ```sh
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
 The release workflow runs the tests and publishes to Hex. It needs no key: the package on hex.pm has a workload identity for this repository, `release.yml` and the `hex` environment. If the package requires approval, a maintainer then approves the staged release on hex.pm.
