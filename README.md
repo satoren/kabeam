@@ -39,7 +39,7 @@ Start servers or applications that the code needs in an optional `setup/0`. If a
 | `fuzz/support/` | Code that targets share. All `.ex` and `.exs` files are compiled before the target, in any order | yes |
 | `fuzz/seeds/parser/` | Your seeds, under any file name. kabeam only reads them | yes |
 | `fuzz/corpus/parser/` | Inputs that kabeam found | as you like |
-| `fuzz/artifacts/parser/` | Failing inputs | as you like |
+| `fuzz/artifacts/parser/` | Failing inputs | yes, with [regression tests](#regression-tests) |
 
 ### Commands
 
@@ -56,6 +56,20 @@ Start servers or applications that the code needs in an optional `setup/0`. If a
 `mix fuzz.run NAME --jobs 4` fuzzes in four OS processes that share the corpus. The first finding stops all of them. With `--keep-going`, they go on, and only the first process that finds a bug minimizes and reports it.
 
 See `mix help fuzz.run` and so on for the options.
+
+### Regression tests
+
+To replay the saved inputs of all targets in `mix test`, add one test file:
+
+```elixir
+# test/fuzz_test.exs
+defmodule MyApp.FuzzTest do
+  use ExUnit.Case
+  use Kabeam.Replay
+end
+```
+
+It runs the files in `fuzz/seeds/` and `fuzz/artifacts/`, so commit the artifacts of the bugs that you find. The test fails until the bug is fixed, and again if it comes back. See `Kabeam.Replay` for options, such as `timeout: 100`.
 
 ### Erlang
 

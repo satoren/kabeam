@@ -6,9 +6,9 @@ defmodule Mix.Tasks.Fuzz.List do
 
   @impl true
   def run([]) do
-    case Path.wildcard("fuzz/*.exs") do
+    case Kabeam.CLI.targets() do
       [] -> Mix.shell().info("No targets. Create one: mix fuzz.add NAME")
-      paths -> Enum.each(paths, &print(Path.basename(&1, ".exs")))
+      names -> Enum.each(names, &print/1)
     end
   end
 

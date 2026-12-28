@@ -12,10 +12,17 @@ defmodule Kabeam.CLI do
 
   @doc "Loads `fuzz/support/` and `fuzz/NAME.exs`. Returns the target and the options for `Kabeam.Engine`."
   def load(name) do
-    path = Path.join("fuzz", name <> ".exs")
-    unless File.exists?(path), do: Mix.raise("#{path} not found. Create it: mix fuzz.add #{name}")
-
+    check_target(name)
     load_support()
+    load_target(name)
+  end
+
+  @doc "The names of all targets."
+  def targets, do: for(path <- Path.wildcard("fuzz/*.exs"), do: Path.basename(path, ".exs"))
+
+  @doc "Like `load/1`, when `fuzz/support/` is loaded already."
+  def load_target(name) do
+    path = Path.join("fuzz", name <> ".exs")
 
     target =
       path
@@ -36,8 +43,14 @@ defmodule Kabeam.CLI do
      ]}
   end
 
+  defp check_target(name) do
+    path = Path.join("fuzz", name <> ".exs")
+    unless File.exists?(path), do: Mix.raise("#{path} not found. Create it: mix fuzz.add #{name}")
+  end
+
   # Unlike `Code.require_file/1`, the order of the files does not matter.
-  defp load_support do
+  @doc "Compiles `fuzz/support/`."
+  def load_support do
     paths = Path.wildcard("fuzz/support/**/*.{ex,exs}")
 
     with [_ | _] <- paths,
