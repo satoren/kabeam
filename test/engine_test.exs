@@ -249,7 +249,68 @@ defmodule Kabeam.EngineTest do
 
     def fuzz(data) do
       Toy.safe(data)
-      for _ <- 1..20, do: spawn(fn -> Process.sleep(300) end)
+      for _ <- 1..20, do: spawn(fn -> Process.sleep(2_500) end)
+    end
+  end
+
+  # The first server only passes on what the second one hangs with.
+  defmodule WithNestedCall do
+    use Kabeam.Target
+
+    def setup do
+      {:ok, _} = Kabeam.BusyServer.start_link()
+      {:ok, _} = Agent.start_link(fn -> nil end, name: __MODULE__)
+    end
+
+    def fuzz("CAST" <> data) do
+      Agent.cast(__MODULE__, fn _ -> Kabeam.BusyServer.handle(data, 50) end)
+      Process.sleep(100)
+    end
+
+    def fuzz(data), do: Agent.get(__MODULE__, fn _ -> Kabeam.BusyServer.handle(data, 50) end)
+  end
+
+  defmodule DescribeWithServer do
+    use Kabeam.Target
+    def setup, do: Agent.start_link(fn -> "from the server" end, name: __MODULE__)
+    def fuzz(_data), do: Process.sleep(:infinity)
+    def describe(_data), do: Agent.get(__MODULE__, & &1)
+  end
+
+  # The worker is started again while an input runs.
+  defmodule BigWorker do
+    use Kabeam.Target
+
+    def setup do
+      start = {Agent, :start_link, [fn -> Enum.to_list(1..5_000_000) end, [name: __MODULE__]]}
+      Supervisor.start_link([%{id: :worker, start: start}], strategy: :one_for_one)
+    end
+
+    def fuzz("K") do
+      Process.exit(Process.whereis(__MODULE__), :kill)
+      Process.sleep(1_000)
+    end
+
+    def fuzz("B"),
+      do: Task.await(Task.async(fn -> length(Enum.to_list(1..5_000_000)) end))
+
+    def fuzz(_data), do: Agent.get(__MODULE__, &hd/1)
+  end
+
+  defmodule SetupWithoutServer do
+    use Kabeam.Target
+    def setup, do: send(Kabeam.EngineTest, :setup)
+    def fuzz("H"), do: Process.sleep(:infinity)
+    def fuzz(_data), do: :ok
+  end
+
+  defmodule LeakAndCrash do
+    use Kabeam.Target
+
+    def fuzz(data) do
+      for _ <- 1..200, do: Processes.fuzz(data)
+      # Every byte is needed, so minimizing takes many runs.
+      if byte_size(data) >= 150, do: raise("crash")
     end
   end
 
@@ -326,18 +387,51 @@ defmodule Kabeam.EngineTest do
     assert %{findings: [%{kind: :atom_leak}]} = fuzz(Atoms, runs: 200_000)
   end
 
-  test "a process leak stops the run even with keep_going" do
-    # What is left ends with this process.
-    {pid, ref} = spawn_monitor(fn -> Process.sleep(:infinity) end)
-    Process.register(pid, __MODULE__)
+  describe "a process leak" do
+    setup do
+      # What is left ends with this process.
+      {pid, ref} = spawn_monitor(fn -> Process.sleep(:infinity) end)
+      Process.register(pid, __MODULE__)
 
-    assert %{findings: [finding], execs: execs} = fuzz(Processes, runs: 50_000, keep_going: true)
-    assert %{kind: :process_leak, message: message} = finding
-    assert message =~ "processes are left"
-    assert execs < 20_000
+      on_exit(fn ->
+        Process.exit(pid, :kill)
+        wait_for_processes(1_000)
+      end)
 
-    Process.exit(pid, :kill)
-    assert_receive {:DOWN, ^ref, _, _, _}
+      %{ref: ref}
+    end
+
+    test "stops the run even with keep_going" do
+      opts = [runs: 50_000, keep_going: true, process_patience: 200]
+      assert %{findings: [finding], execs: execs} = fuzz(Processes, opts)
+      assert %{kind: :process_leak, message: message} = finding
+      assert message =~ "processes are left"
+      assert execs < 20_000
+    end
+
+    test "is noticed while a crash is minimized" do
+      input = String.duplicate("x", 150)
+      opts = [seeds: [input], keep_going: true, process_patience: 200, runs: 10_000]
+      before = :erlang.system_info(:process_count)
+      kinds = fuzz(LeakAndCrash, opts).findings |> Enum.map(& &1.kind) |> Enum.sort()
+      assert [:error, :process_leak] = kinds
+      assert :erlang.system_info(:process_count) - before < 15_000
+    end
+
+    test "is noticed by minimize/3" do
+      input = String.duplicate("x", 150)
+      opts = [modules: [Toy], process_patience: 200]
+      before = :erlang.system_info(:process_count)
+      assert {_, {:crash, :error, _, _}, nil} = Engine.minimize(LeakAndCrash, input, opts)
+      assert :erlang.system_info(:process_count) - before < 15_000
+    end
+  end
+
+  defp wait_for_processes(max) do
+    if :erlang.system_info(:process_count) > max do
+      Process.sleep(20)
+      wait_for_processes(max)
+    end
   end
 
   test "processes that end by themselves are not a leak" do
@@ -601,6 +695,45 @@ defmodule Kabeam.EngineTest do
         end)
 
       assert [:ok, {:crash, :timeout, _, _}, :ok] = results
+    end
+
+    test "a server that hangs behind another one is started again" do
+      for hang <- ["H", "CASTH"] do
+        results =
+          Kabeam.Setup.with_setup(WithNestedCall, [], fn -> :ok end, fn ->
+            for data <- ["a", hang, "a"],
+                do: Kabeam.Setup.run(WithNestedCall, data, timeout: 1_000)
+          end)
+
+        assert [:ok, {:crash, _, _, _}, :ok] = results
+      end
+    end
+
+    test "describe/1 can use the server after a hang" do
+      assert %{findings: [%{kind: :timeout, description: "from the server"}]} =
+               fuzz(DescribeWithServer, timeout: 50)
+    end
+
+    test "the memory limit counts for what an input starts, not for a server that restarts" do
+      opts = [memory: 32, timeout: 5_000]
+
+      results =
+        Kabeam.Setup.with_setup(BigWorker, opts, fn -> :ok end, fn ->
+          for data <- ["a", "K", "a", "B", "a"], do: Kabeam.Setup.run(BigWorker, data, opts)
+        end)
+
+      assert [:ok, :ok, :ok, {:crash, :killed, _, _}, :ok] = results
+    end
+
+    test "setup does not run again after a hang if it started nothing" do
+      Process.register(self(), __MODULE__)
+
+      Kabeam.Setup.with_setup(SetupWithoutServer, [], fn -> :ok end, fn ->
+        for data <- ["H", "H", "a"], do: Kabeam.Setup.run(SetupWithoutServer, data, timeout: 20)
+      end)
+
+      assert_received :setup
+      refute_received :setup
     end
 
     test "a hang of a server is minimized to what causes it" do

@@ -79,7 +79,7 @@ defmodule Kabeam.Replay do
         nil
 
       crash ->
-        [Runner.format(crash), Runner.describe(target, data, opts)]
+        [Runner.format(crash), Setup.describe(target, data, opts)]
         |> Enum.reject(&is_nil/1)
         |> Enum.join("\n")
     end

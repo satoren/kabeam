@@ -25,11 +25,20 @@ defmodule Mix.Tasks.Fuzz.Tmin do
             Mix.raise("#{input} does not fail")
 
           {smaller, crash, path} ->
-            report(data, smaller, crash, path, Kabeam.Runner.describe(target, smaller, opts))
+            report(data, smaller, crash, path, describe(target, smaller, opts))
         end
 
       _ ->
         Mix.raise("Usage: mix fuzz.tmin NAME INPUT_FILE [options]")
+    end
+  end
+
+  # Only then, as `setup/0` runs once more.
+  defp describe(target, data, opts) do
+    if function_exported?(target, :describe, 1) do
+      Kabeam.Setup.with_setup(target, opts, fn -> :ok end, fn ->
+        Kabeam.Setup.describe(target, data, opts)
+      end)
     end
   end
 

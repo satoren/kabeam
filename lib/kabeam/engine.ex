@@ -1,7 +1,7 @@
 defmodule Kabeam.Engine do
   @moduledoc "The fuzzing loop: pick, mutate, run, keep what reaches new behaviour."
 
-  alias Kabeam.{Compare, Corpus, Coverage, Files, Known, Mutator, Runner, Setup, Shrink}
+  alias Kabeam.{Compare, Corpus, Coverage, Files, Known, Leak, Mutator, Runner, Setup, Shrink}
 
   # How often to print the status and to look for inputs of other processes.
   @tick 2_000
@@ -10,11 +10,6 @@ defmodule Kabeam.Engine do
   # takes many atoms from many runs. The atom table holds about a million.
   @atom_leak_atoms 10_000
   @atom_leak_runs 20
-
-  # Processes that are left behind. The VM allows at least 262,144. Some may only need a
-  # moment to end, so wait for them this long, in milliseconds.
-  @process_leak 10_000
-  @process_patience 1_000
 
   # Limit for minimizing one finding, in milliseconds. `minimize/3` has none.
   # Every attempt that still hangs takes the whole timeout, so do not insist.
@@ -55,7 +50,6 @@ defmodule Kabeam.Engine do
     edges: 0,
     atoms: 0,
     atom_runs: 0,
-    processes: 0,
     findings: %{}
   ]
 
@@ -95,11 +89,10 @@ defmodule Kabeam.Engine do
       target: target,
       coverage: coverage,
       dict: List.to_tuple(dict),
-      opts: opts,
+      opts: [processes: Leak.count()] ++ opts,
       started: now,
       ticked: now,
-      known: Known.new(opts[:known_dir]),
-      processes: :erlang.system_info(:process_count)
+      known: Known.new(opts[:known_dir])
     }
 
     log(state, "seed=#{seed} branches=#{coverage.size} dict=#{length(dict)}")
@@ -165,7 +158,7 @@ defmodule Kabeam.Engine do
   @doc "Shrinks a failing input. Returns `:ok` if it does not fail, or `{data, crash, path}`."
   def minimize(target, data, opts) do
     instrumented(target, opts, fn coverage ->
-      opts = [coverage: coverage] ++ opts
+      opts = [coverage: coverage, processes: Leak.count()] ++ opts
 
       case Setup.run(target, data, opts) do
         :ok ->
@@ -312,20 +305,13 @@ defmodule Kabeam.Engine do
 
   # Here, as everything that runs an input in large numbers comes along.
   defp check_processes(state, data) do
-    if leaked_processes(state) >= @process_leak and
-         not processes_end?(state, div(@process_patience, 50)),
-       do: process_leak(state, data),
-       else: state
+    if Leak.processes?(state.opts, session_end(state)),
+      do: process_leak(state, data),
+      else: state
   end
 
-  defp leaked_processes(state), do: :erlang.system_info(:process_count) - state.processes
-
-  defp processes_end?(_state, 0), do: false
-
-  defp processes_end?(state, count) do
-    Process.sleep(50)
-    leaked_processes(state) < @process_leak or processes_end?(state, count - 1)
-  end
+  defp session_end(%{opts: opts, started: started}),
+    do: if(opts[:max_time], do: started + opts[:max_time] * 1000, else: :infinity)
 
   # Mutating hangs and memory blowups is too slow, so they are not kept.
   # Their coverage must then not count as seen, or faster inputs would be dropped.
@@ -439,8 +425,8 @@ defmodule Kabeam.Engine do
 
   defp process_leak(state, data) do
     leak(state, data, :process_leak, fn ->
-      "** process leak: #{leaked_processes(state)} processes are left after #{state.execs} runs" <>
-        "#{where_processes_are()}. Look for processes that are started without a link and never end."
+      "** process leak: #{Leak.left(state.opts)} processes are left after #{state.execs} runs" <>
+        "#{where_processes_are()}. Look for processes that are started without a link and do not end, or take long to."
     end)
   end
 
@@ -469,7 +455,7 @@ defmodule Kabeam.Engine do
 
   defp add_finding(state, signature, kind, data, message) do
     path = Files.write(state.opts[:artifact_dir], "#{kind}-", data)
-    description = Runner.describe(state.target, data, state.opts)
+    description = Setup.describe(state.target, data, state.opts)
     Coverage.clear(state.coverage)
 
     finding = %{kind: kind, input: data, path: path, message: message, description: description}
@@ -502,8 +488,8 @@ defmodule Kabeam.Engine do
 
     time = if kind in [:timeout, :killed], do: @slow_shrink_time, else: @shrink_time
     deadline = System.monotonic_time(:millisecond) + time
-    max_time = state.opts[:max_time]
-    deadline = if max_time, do: min(deadline, state.started + max_time * 1000), else: deadline
+    # Any integer < :infinity.
+    deadline = min(deadline, session_end(state))
 
     {smaller, crash} = Shrink.run(state.target, data, crash, state.opts, deadline)
     Coverage.clear(state.coverage)

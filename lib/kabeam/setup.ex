@@ -9,28 +9,27 @@ defmodule Kabeam.Setup do
   # The same happens after a hang. The server may still be busy with that input, and
   # would let every other one hang as well, also while the finding is minimized.
 
-  alias Kabeam.Runner
+  alias Kabeam.{MemoryGuard, Runner}
 
-  defstruct [:target, :allow, :after_setup, :pid, :ref, links: []]
+  defstruct [:target, :allow, :after_setup, :guard, :pid, :ref, links: []]
 
   @doc """
   Calls `setup/0`, if the target has it, then `fun`. Inside `fun`, use `run/3`
   instead of `Kabeam.Runner.run/3`. `after_setup` follows every call of `setup/0`.
 
   The option `:memory` also limits every process that starts in the meantime, as the
-  target may start some. Only `setup/0` and what it starts are left out.
+  target may start some. Only `setup/0` and what it starts, also later, are left out.
   """
   def with_setup(target, opts, after_setup, fun) do
     allow = Runner.allowed(target)
-    put(start(%__MODULE__{target: target, allow: allow, after_setup: after_setup}))
-    # A process does not inherit the limit of the one that starts it. This is the default
-    # for the whole VM, and too slow to set for every input.
-    default = :erlang.system_flag(:max_heap_size, Runner.heap_limit(opts))
+    state = start(%__MODULE__{target: target, allow: allow, after_setup: after_setup})
+    guard = MemoryGuard.start(Runner.heap_limit(opts).size)
+    put(%{state | guard: guard})
 
     try do
       fun.()
     after
-      :erlang.system_flag(:max_heap_size, default)
+      MemoryGuard.stop(guard)
       stop(Process.delete(__MODULE__))
     end
   end
@@ -40,11 +39,11 @@ defmodule Kabeam.Setup do
   After a hang, that is killed and started again by the next run.
   """
   def run(target, data, opts) do
-    state = Process.get(__MODULE__)
-    state = if state.pid, do: state, else: put(restart(state))
+    state = started()
     result = Runner.run(target, data, [allow: state.allow] ++ opts)
 
-    if is_pid(state.pid) and unfinished?(result) do
+    # Without a server there is nothing that may be busy, and `setup/0` can be slow.
+    if is_pid(state.pid) and state.links != [] and unfinished?(result) do
       kill(state)
       put(%{state | pid: nil})
       result
@@ -53,13 +52,34 @@ defmodule Kabeam.Setup do
     end
   end
 
+  @doc "Like `Kabeam.Runner.describe/3`, with what `setup/0` starts, also after a crash or a hang."
+  def describe(target, data, opts) do
+    if function_exported?(target, :describe, 1) do
+      # A finding must be reported in any case. The next run raises the error again.
+      try do
+        started()
+        nil
+      catch
+        kind, reason ->
+          "(setup/0 failed: #{Exception.format_banner(kind, reason, __STACKTRACE__)})"
+      end || Runner.describe(target, data, opts)
+    end
+  end
+
+  defp started do
+    state = Process.get(__MODULE__)
+    if state.pid, do: state, else: put(restart(state))
+  end
+
   defp check_exit(state, result) do
     case exit_reason(state) do
       nil ->
         result
 
       {:down, reason} ->
-        await_exit(state.links)
+        unless timeout?(reason), do: await_exit(state.links)
+        # One that is busy does not notice that the others are gone.
+        kill(state)
         # Started again by the next run, after the caller has collected the coverage.
         put(%{state | pid: nil})
         if result == :ok, do: Runner.exited(reason, state.allow), else: result
@@ -68,9 +88,16 @@ defmodule Kabeam.Setup do
 
   # Whether a server may still be working on the input.
   defp unfinished?({:crash, kind, _, _}) when kind in [:timeout, :killed], do: true
-  # `GenServer.call/3` has a timeout of its own.
-  defp unfinished?({:crash, :exit, {:timeout, {_, _, _}}, _}), do: true
+  defp unfinished?({:crash, :exit, reason, _}), do: timeout?(reason)
   defp unfinished?(_result), do: false
+
+  # `GenServer.call/3` has a timeout of its own. If a server calls another one, it fails with
+  # that, and its own caller with `{reason, {module, function, args}}` around it. In a server
+  # that ends, there is a stack around it.
+  defp timeout?({:timeout, {_, _, _}}), do: true
+  defp timeout?({reason, {module, _, _}}) when is_atom(module), do: timeout?(reason)
+  defp timeout?({reason, stack}) when is_list(stack), do: timeout?(reason)
+  defp timeout?(_reason), do: false
 
   defp put(state) do
     Process.put(__MODULE__, state)
@@ -78,13 +105,10 @@ defmodule Kabeam.Setup do
   end
 
   defp restart(state) do
-    limit = :erlang.system_flag(:max_heap_size, 0)
-
-    try do
-      start(state)
-    after
-      :erlang.system_flag(:max_heap_size, limit)
-    end
+    MemoryGuard.pause(state.guard, fn ->
+      state = start(state)
+      {state, Enum.filter([state.pid | state.links], &is_pid/1)}
+    end)
   end
 
   defp start(%{target: target} = state) do
