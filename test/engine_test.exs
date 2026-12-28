@@ -44,6 +44,15 @@ defmodule Kabeam.EngineTest do
     end
   end
 
+  defmodule Chain do
+    use Kabeam.Target
+
+    def fuzz(data) do
+      if Kabeam.Compare.tracing?(), do: :counters.add(:persistent_term.get(__MODULE__), 1, 1)
+      Toy.chain(0, data)
+    end
+  end
+
   defmodule Strict do
     use Kabeam.Target
     def fuzz(data), do: Toy.strict(data)
@@ -477,6 +486,16 @@ defmodule Kabeam.EngineTest do
     test "an error in setup is raised" do
       assert_raise RuntimeError, "no database", fn -> fuzz(BadSetup) end
     end
+  end
+
+  test "compared values do not take the time of all other inputs" do
+    :persistent_term.put(Chain, :counters.new(1, []))
+    seed = for n <- 1..200, into: "", do: <<:erlang.phash2(n, 4_294_967_296)::32>>
+    # Enough to go on for the whole run.
+    assert %{execs: 2000, corpus: corpus} = fuzz(Chain, runs: 2000, seeds: [seed])
+    assert length(corpus) > 10
+    traced = :counters.get(:persistent_term.get(Chain), 1)
+    assert traced in 10..300
   end
 
   test "the options of a target are evaluated once, not for every input" do

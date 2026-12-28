@@ -27,7 +27,7 @@ defmodule Kabeam.Engine do
   @compare_runs 32
   @compare_again 128
   # At most 1 out of this many parts of the time goes into that.
-  @compare_share 4
+  @compare_share 8
 
   defstruct [
     :target,
