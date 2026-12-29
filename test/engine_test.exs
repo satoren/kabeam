@@ -304,10 +304,10 @@ defmodule Kabeam.EngineTest do
     def setup do
       if :persistent_term.get(__MODULE__), do: raise("lock exists")
       :persistent_term.put(__MODULE__, true)
-      Agent.start_link(fn -> nil end)
+      Agent.start_link(fn -> nil end, name: __MODULE__)
     end
 
-    def fuzz("HH"), do: Process.sleep(:infinity)
+    def fuzz("HH"), do: Agent.get(__MODULE__, fn _ -> Process.sleep(:infinity) end)
     def fuzz(data), do: Toy.safe(data)
   end
 

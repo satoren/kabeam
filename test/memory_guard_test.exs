@@ -26,6 +26,7 @@ defmodule Kabeam.MemoryGuardTest do
 
     @impl true
     def handle_call(:helper, _from, _helper), do: {:reply, :ok, helper()}
+    def handle_call(:hang, _from, _helper), do: Process.sleep(:infinity)
     def handle_call(:wait, _from, helper), do: {:reply, await(helper), helper}
 
     defp helper do
@@ -45,7 +46,7 @@ defmodule Kabeam.MemoryGuardTest do
   defmodule WithHelper do
     use Kabeam.Target
     def setup, do: GenServer.start_link(Server, nil, name: Server)
-    def fuzz("H"), do: Process.sleep(:infinity)
+    def fuzz("H"), do: GenServer.call(Server, :hang)
 
     def fuzz(data) do
       if data == "new", do: GenServer.call(Server, :helper)

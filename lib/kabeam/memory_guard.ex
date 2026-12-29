@@ -23,14 +23,17 @@ defmodule Kabeam.MemoryGuard do
     %{pid: pid, words: words, previous: :erlang.system_monitor(pid, large_heap: words)}
   end
 
-  @doc "Calls `fun`, which returns more processes to leave out, without a limit."
-  def pause(nil, fun), do: elem(fun.(), 0)
+  @doc "Calls `fun` without a limit, and leaves out all processes that are new afterwards, too."
+  def pause(nil, fun), do: fun.()
 
   def pause(guard, fun) do
     :erlang.system_monitor(:undefined)
+    before = Process.list()
 
     try do
-      {result, pids} = fun.()
+      result = fun.()
+      # Not only what comes from a known one: the parent of a process may have ended.
+      pids = Process.list() -- before
       ref = make_ref()
       send(guard.pid, {:leave_out, self(), ref, pids})
       receive do: (^ref -> result)

@@ -28,7 +28,7 @@ defmodule Fuzz.Parser do
 end
 ```
 
-Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again. After an input that hangs, such a server is killed and started again, too.
+Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again. If such a server is still busy after an input that hangs, it is started again, too.
 
 ### Files
 

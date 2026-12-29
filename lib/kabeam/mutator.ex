@@ -8,6 +8,9 @@ defmodule Kabeam.Mutator do
                 "99999999999999999999", "\n", "\r\n", "\"", "\\", "é", "😀", <<0xC3>>,
                 <<0xED, 0xA0, 0x80>>}
 
+  # Bytes that one mutation may add by repeating a part.
+  @repeated 512
+
   @doc "Applies 1 to 16 stacked mutations. `other` is a second input for splicing."
   def mutate(data, other, dict, max_len) do
     rounds = 1 <<< (:rand.uniform(5) - 1)
@@ -122,7 +125,9 @@ defmodule Kabeam.Mutator do
   # Reaches deep recursions, and code that is slow for long inputs.
   defp repeat(bytes) do
     bytes = binary_part(bytes, 0, min(byte_size(bytes), :rand.uniform(16)))
-    :binary.copy(bytes, 1 <<< :rand.uniform(8))
+    # Mostly a few times, as long inputs are slow and rarely needed.
+    copies = 1 <<< min(:rand.uniform(8), :rand.uniform(8))
+    :binary.copy(bytes, min(copies, div(@repeated, byte_size(bytes))))
   end
 
   defp splice(data, other) do

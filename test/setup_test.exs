@@ -31,6 +31,9 @@ defmodule Kabeam.SetupTest do
     end
 
     @impl true
+    def handle_call("hang", _from, _state), do: Process.sleep(:infinity)
+
+    @impl true
     def terminate(_reason, _state) do
       Process.sleep(300)
       send(Kabeam.SetupTest, :terminated)
@@ -52,8 +55,89 @@ defmodule Kabeam.SetupTest do
       if :persistent_term.get(__MODULE__), do: raise("no connection")
     end
 
-    def fuzz("hang"), do: Process.sleep(:infinity)
+    def fuzz("hang"), do: GenServer.call(SlowServer, "hang")
     def fuzz(_data), do: :ok
+  end
+
+  # One server is not linked, so it does not notice when the others end.
+  defmodule Unlinked do
+    use Kabeam.Target
+
+    def setup do
+      {:ok, _} = Agent.start(fn -> nil end, name: __MODULE__)
+      Server.start_link()
+    end
+
+    def fuzz(data), do: GenServer.call(Server, data)
+  end
+
+  # Leaves something behind if it is killed.
+  defmodule Lock do
+    use GenServer
+
+    @impl true
+    def init(_) do
+      Process.flag(:trap_exit, true)
+      if :persistent_term.get(__MODULE__, false), do: raise("lock exists")
+      :persistent_term.put(__MODULE__, true)
+      {:ok, nil}
+    end
+
+    @impl true
+    def terminate(_reason, _state), do: :persistent_term.put(__MODULE__, false)
+  end
+
+  defmodule WithLock do
+    use Kabeam.Target
+
+    def setup do
+      send(Kabeam.SetupTest, :setup)
+      children = [%{id: Lock, start: {GenServer, :start_link, [Lock, nil]}}, server()]
+      {:ok, _} = Supervisor.start_link(children, strategy: :one_for_one)
+    end
+
+    defp server, do: %{id: Server, start: {Server, :start_link, []}}
+
+    def fuzz("loop"), do: Process.sleep(:infinity)
+    def fuzz(data), do: GenServer.call(Server, data)
+  end
+
+  # Nothing tells where the helper comes from, as its parent has ended.
+  defmodule Orphan do
+    use Kabeam.Target
+
+    def setup do
+      test = self()
+
+      spawn(fn ->
+        pid = spawn(&helper/0)
+        Process.register(pid, __MODULE__)
+        send(test, :started)
+      end)
+
+      receive do: (:started -> :ok)
+      Server.start_link()
+    end
+
+    defp helper do
+      receive do
+        {:grow, from} ->
+          list = Enum.to_list(1..3_000_000)
+          Process.sleep(100)
+          send(from, length(list))
+          helper()
+
+        :stop ->
+          :ok
+      end
+    end
+
+    def fuzz("hang"), do: GenServer.call(Server, "hang")
+
+    def fuzz(_data) do
+      send(__MODULE__, {:grow, self()})
+      receive do: (n when is_integer(n) -> :ok)
+    end
   end
 
   setup do
@@ -96,5 +180,50 @@ defmodule Kabeam.SetupTest do
     end)
 
     assert Process.whereis(SlowServer) == nil
+  end
+
+  test "a server that is not linked does not delay the others" do
+    {time, :ok} =
+      :timer.tc(fn ->
+        with_setup(Unlinked, fn ->
+          assert {:crash, :error, _, _} = Setup.run(Unlinked, "crash", [])
+          assert :ok = Setup.run(Unlinked, "good", [])
+        end)
+
+        :ok
+      end)
+
+    assert time < 2_000_000
+    assert Process.whereis(Unlinked) == nil
+  end
+
+  test "servers that are not busy are left alone, or end in an orderly way" do
+    with_setup(WithLock, fn ->
+      assert_received :setup
+      assert {:crash, :timeout, _, _} = Setup.run(WithLock, "loop", timeout: 50)
+      assert :ok = Setup.run(WithLock, "good", timeout: 50)
+      refute_received :setup
+
+      assert {:crash, :timeout, _, _} = Setup.run(WithLock, "hang", timeout: 50)
+      assert :ok = Setup.run(WithLock, "good", timeout: 50)
+      assert_received :setup
+    end)
+
+    refute :persistent_term.get(Lock)
+  end
+
+  test "the memory limit leaves out all that setup/0 starts, also the second time" do
+    opts = [memory: 16, timeout: 2_000]
+
+    results =
+      Setup.with_setup(Orphan, opts, fn -> :ok end, fn ->
+        first = Setup.run(Orphan, "a", opts)
+        send(Orphan, :stop)
+        {:crash, :timeout, _, _} = Setup.run(Orphan, "hang", [timeout: 50] ++ opts)
+        [first, Setup.run(Orphan, "a", opts)]
+      end)
+
+    send(Orphan, :stop)
+    assert [:ok, :ok] = results
   end
 end

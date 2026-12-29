@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- After an input that hangs, what `setup/0` started is killed and started again. Before, a server that was still busy let every other input hang as well, and the finding was minimized to an input that did not cause it.
+- If a server that `setup/0` started is still busy after an input that hangs, `setup/0` runs again. Before, a server that was still busy let every other input hang as well, and the finding was minimized to an input that did not cause it.
 - `--memory` also limits the processes that a target starts.
 - Processes that a target leaves behind are reported as a process leak.
 - Atoms that the code matches or compares with are used as a dictionary.

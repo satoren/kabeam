@@ -6,14 +6,19 @@ defmodule Kabeam.Setup do
   # is linked to that process, so when an input crashes the server, the fuzzer
   # survives, can report the input, and calls `setup/0` again for the next one.
   #
-  # The same happens after a hang. The server may still be busy with that input, and
-  # would let every other one hang as well, also while the finding is minimized.
+  # The same happens if a server is still busy after a hang. It would let every other
+  # input hang as well, also while the finding is minimized.
 
   alias Kabeam.{MemoryGuard, Runner}
 
   # How long processes have to end by themselves, in milliseconds. As long as a supervisor
   # gives its children.
   @patience 5_000
+  # The same if one of them is busy, which may never end.
+  @grace 200
+
+  # Where a server waits for messages.
+  @behaviours [:gen_server, :gen_statem, :gen_event]
 
   defstruct [:target, :allow, :after_setup, :guard, :pid, :ref, links: []]
 
@@ -40,7 +45,7 @@ defmodule Kabeam.Setup do
 
   @doc """
   Like `Kabeam.Runner.run/3`, and also detects a crash of what `setup/0` started.
-  After a hang, that is killed and started again by the next run.
+  If that is still busy after a hang, it is ended and started again by the next run.
   """
   def run(target, data, opts) do
     state = started()
@@ -102,26 +107,64 @@ defmodule Kabeam.Setup do
   # when it is needed, after the caller has collected the coverage.
   # Returns `:ok`, or `{:down, reason}` if something that `setup/0` started has crashed.
   defp settle(state, busy?) do
-    # Without a server there is nothing that may be busy, and `setup/0` can be slow.
-    if is_pid(state.pid) and state.links != [] and busy? do
-      finish(state, 0)
+    # `setup/0` can be slow, so leave servers alone that have nothing to do with the hang.
+    # What is not linked would not be started again.
+    if busy? and is_pid(state.pid) and state.links != [] and
+         Enum.any?(state.links ++ descendants(state.pid), &busy?/1) do
+      finish(state, true)
       :ok
     else
       with {:down, reason} <- exit_reason(state) do
-        finish(state, if(timeout?(reason), do: 0, else: @patience))
+        finish(state, timeout?(reason))
         {:down, reason}
       end
     end
   end
 
+  # Whether a server does something else than to wait for the next message. This is also
+  # true for a process that is not a server, as it cannot be told what that waits for.
+  defp busy?(pid) do
+    case Process.info(pid, [:current_function, :message_queue_len]) do
+      [current_function: {:erlang, :hibernate, _}, message_queue_len: 0] -> false
+      [current_function: {module, _, _}, message_queue_len: 0] -> module not in @behaviours
+      nil -> false
+      _ -> true
+    end
+  end
+
   # Afterwards nothing is left of what `setup/0` has started, so it can run again.
-  defp finish(%{pid: host, ref: ref, links: links} = state, patience) do
+  # Servers can clean up, such as remove a lock, unless they are `busy?`.
+  defp finish(%{pid: host, ref: ref, links: links} = state, busy?) do
     if ref, do: Process.demonitor(ref, [:flush])
-    if patience > 0, do: await_exit([host | links] ++ descendants(host), patience)
-    # A process that hangs does not react to anything else.
+    send(host, {__MODULE__, :stop})
+    pids = [host | links] ++ Enum.filter(descendants(host), &below?(&1, host, links))
+
+    if busy? do
+      await_exit(pids, @grace)
+      # Not a supervisor that waits for a busy server: it still has to end the others.
+      kill_all(Enum.filter(pids, &(busy?(&1) and not supervisor?(&1))))
+    end
+
+    await_exit(pids, @patience)
+    # A process that is not linked does not notice any of this.
     kill_all([host | links])
     kill_descendants(host)
     put(%{state | pid: nil, ref: nil, links: []})
+  end
+
+  # Whether the one that was started by the host, and has started `pid`, is linked.
+  defp below?(pid, host, links) do
+    case pid |> ancestors() |> Enum.take_while(&(&1 != host)) |> List.last(pid) do
+      name when is_atom(name) -> Process.whereis(name) in links
+      top -> top in links
+    end
+  end
+
+  defp supervisor?(pid) do
+    with {:dictionary, dictionary} <- Process.info(pid, :dictionary),
+         {_, {:supervisor, _, _}} <- List.keyfind(dictionary, :"$initial_call", 0),
+         do: true,
+         else: (_ -> false)
   end
 
   # Whether a server may still be working on the input.
@@ -143,10 +186,7 @@ defmodule Kabeam.Setup do
   end
 
   defp restart(state) do
-    MemoryGuard.pause(state.guard, fn ->
-      state = start(state)
-      {state, Enum.filter([state.pid | state.links], &is_pid/1)}
-    end)
+    MemoryGuard.pause(state.guard, fn -> start(state) end)
   end
 
   defp start(%{target: target} = state) do
@@ -169,11 +209,12 @@ defmodule Kabeam.Setup do
         %{state | pid: pid, ref: ref, links: links}
 
       {^tag, :failed, kind, reason, stack, links} ->
-        finish(%{state | pid: pid, ref: ref, links: links}, @patience)
+        finish(%{state | pid: pid, ref: ref, links: links}, false)
         :erlang.raise(kind, reason, stack)
 
       {:DOWN, ^ref, :process, ^pid, reason} ->
-        finish(%{state | pid: pid, links: []}, @patience)
+        # What was linked got a signal to end, but is not known any more.
+        finish(%{state | pid: pid, ref: nil, links: descendants(pid)}, true)
         raise "setup/0 of #{inspect(target)} failed: #{Exception.format_exit(reason)}"
     end
   end
@@ -225,8 +266,7 @@ defmodule Kabeam.Setup do
   end
 
   defp stop(%{pid: pid} = state) when is_pid(pid) do
-    send(pid, {__MODULE__, :stop})
-    finish(state, @patience)
+    finish(state, false)
     Process.delete(__MODULE__)
   end
 
@@ -248,11 +288,14 @@ defmodule Kabeam.Setup do
   defp descendants(host), do: Enum.filter(Process.list(), &descendant?(&1, host))
 
   # OTP processes know who started them, and who started those.
-  defp descendant?(pid, host) do
+  defp descendant?(pid, host), do: host in ancestors(pid)
+
+  # The nearest one first, as pids or names.
+  defp ancestors(pid) do
     with {:dictionary, dictionary} <- Process.info(pid, :dictionary),
-         {_, [_ | _] = ancestors} <- List.keyfind(dictionary, :"$ancestors", 0),
-         do: host in ancestors,
-         else: (_ -> false)
+         {_, ancestors} when is_list(ancestors) <- List.keyfind(dictionary, :"$ancestors", 0),
+         do: ancestors,
+         else: (_ -> [])
   end
 
   defp kill_all(pids) do

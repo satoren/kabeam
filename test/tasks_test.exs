@@ -270,10 +270,10 @@ defmodule Kabeam.TasksTest do
       def setup do
         if File.exists?("lock"), do: raise("lock exists")
         File.write!("lock", "")
-        Agent.start_link(fn -> nil end)
+        Agent.start_link(fn -> nil end, name: __MODULE__)
       end
 
-      def fuzz(data), do: Kabeam.Toy.hang(data)
+      def fuzz(data), do: Agent.get(__MODULE__, fn _ -> Kabeam.Toy.hang(data) end)
     end
     """)
 
