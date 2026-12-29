@@ -88,6 +88,32 @@ defmodule Kabeam.ReplayTest do
     end
   end
 
+  test "a process leak fails, and an atom leak is not claimed to be fixed", %{id: id} do
+    write("fuzz/one.exs", """
+    defmodule Fuzz.#{id}.Leaks do
+      use Kabeam.Target, instrument: [Kabeam.Toy]
+      def fuzz("leak"), do: spawn(fn -> Process.sleep(2_000) end)
+      def fuzz("short"), do: spawn(fn -> Process.sleep(50) end)
+      def fuzz(_), do: :ok
+    end
+    """)
+
+    write("fuzz/artifacts/one/process_leak-1", "leak")
+    write("fuzz/artifacts/one/process_leak-2", "short")
+    write("fuzz/artifacts/one/process_leak-3", "fixed")
+    write("fuzz/artifacts/one/atom_leak-1", "atom")
+
+    printed =
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        assert [{"fuzz/artifacts/one/process_leak-1", message}] =
+                 Replay.run("one", process_patience: 300)
+
+        assert message =~ "process leak"
+      end)
+
+    assert printed =~ "atom_leak-1: one input is not enough"
+  end
+
   test "mistakes are errors, not missing tests", %{id: id} do
     assert_raise ArgumentError, ~r/no such targets in fuzz\/: nope/, fn ->
       define(id, targets: ["one", "nope"])

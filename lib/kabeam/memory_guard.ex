@@ -6,7 +6,12 @@ defmodule Kabeam.MemoryGuard do
   # VM would also count for what a supervisor from `setup/0` starts again. So the VM tells
   # this process about each large heap, and it looks at where that process comes from.
 
-  @doc "Starts a guard. All processes that exist already, and what they start, are left out."
+  @doc """
+  Starts a guard. The caller gets `{Kabeam.Stray, pids, crash}` for each process that it kills,
+  with that process and all that it is known to come from.
+
+  All processes that exist already, and what they start, are left out.
+  """
   def start(words)
 
   # No limit. The VM would take this as the smallest one that it supports.
@@ -53,7 +58,10 @@ defmodule Kabeam.MemoryGuard do
   defp loop(owner, known) do
     receive do
       {:monitor, pid, :large_heap, _info} ->
-        unless left_out?(pid, owner, known), do: Process.exit(pid, :kill)
+        origins = all_origins([pid], MapSet.new([owner]))
+
+        # The owner is known, but also starts the process of every input, so that does not count.
+        if Enum.all?(origins, &(&1 == owner or &1 not in known)), do: kill(pid, owner, origins)
         loop(owner, known)
 
       {:leave_out, from, ref, pids} ->
@@ -65,20 +73,22 @@ defmodule Kabeam.MemoryGuard do
     end
   end
 
-  # Whether it is known, or comes from one that is. The owner is known, but also starts the
-  # process of every input, so that does not count.
-  defp left_out?(pid, owner, known),
-    do: pid in known or comes_from?(origins(pid), known, MapSet.new([owner]))
+  defp kill(pid, owner, origins) do
+    # There is none if it has ended already.
+    with {:current_stacktrace, stack} <- Process.info(pid, :current_stacktrace) do
+      # First, so that the owner has it when it notices the end of the process.
+      send(owner, {Kabeam.Stray, MapSet.to_list(origins), {:crash, :killed, :child, stack}})
+      Process.exit(pid, :kill)
+    end
+  end
 
   # Looks at each process once, as all callers of a nested task have callers in common.
-  defp comes_from?([], _known, _seen), do: false
+  defp all_origins([], seen), do: seen
 
-  defp comes_from?([pid | rest], known, seen) do
-    cond do
-      pid in seen -> comes_from?(rest, known, seen)
-      pid in known -> true
-      true -> comes_from?(origins(pid) ++ rest, known, MapSet.put(seen, pid))
-    end
+  defp all_origins([pid | rest], seen) do
+    if pid in seen,
+      do: all_origins(rest, seen),
+      else: all_origins(origins(pid) ++ rest, MapSet.put(seen, pid))
   end
 
   # A task below a supervisor from `setup/0` still belongs to the input that asked for it,

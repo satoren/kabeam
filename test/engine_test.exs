@@ -186,6 +186,16 @@ defmodule Kabeam.EngineTest do
     def fuzz(_), do: Process.sleep(:infinity)
   end
 
+  defmodule BlowUp do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.blow_up(data)
+  end
+
+  defmodule Later do
+    use Kabeam.Target, unlinked: true, allow: [ArgumentError]
+    def fuzz(data), do: Kabeam.ToyLater.fail_later(data)
+  end
+
   defmodule WithServer do
     use Kabeam.Target
     def setup, do: Kabeam.ToyServer.start_link()
@@ -457,6 +467,33 @@ defmodule Kabeam.EngineTest do
     default = :erlang.system_info(:max_heap_size)
     assert %{findings: [%{kind: :killed}]} = fuzz(BigTask, seeds: ["B"], memory: 32)
     assert :erlang.system_info(:max_heap_size) == default
+  end
+
+  test "a heap blowup of a process that is not linked is found, minimized and told apart" do
+    opts = [seeds: ["a-long", "b-long"], memory: 16, runs: 2_000, keep_going: true]
+    assert %{findings: [_, _] = findings} = fuzz(BlowUp, opts)
+    assert Enum.all?(findings, &(&1.kind == :killed))
+    assert ["a", "b"] = findings |> Enum.map(& &1.input) |> Enum.sort()
+    messages = Enum.map_join(findings, & &1.message)
+    assert messages =~ "in a process that the target started"
+    assert messages =~ "grow_a/1"
+    assert messages =~ "grow_b/1"
+  end
+
+  test "a failure that comes after the last run is found" do
+    assert %{findings: [%{kind: :killed}]} = fuzz(BlowUp, seeds: ["a"], memory: 16, runs: 2)
+  end
+
+  test "a crash of a process that is not linked is found and minimized" do
+    %{level: level} = :logger.get_primary_config()
+    :logger.set_primary_config(:level, :none)
+    on_exit(fn -> :logger.set_primary_config(:level, level) end)
+
+    opts = [modules: [Kabeam.ToyLater], seeds: ["F-long"], runs: 5_000, keep_going: true]
+    assert %{findings: [finding]} = fuzz(Later, opts)
+    assert %{kind: :error, input: "F", message: message} = finding
+    assert message =~ "later"
+    assert message =~ "fail_later/1"
   end
 
   test "correct code has no findings" do

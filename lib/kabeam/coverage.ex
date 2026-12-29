@@ -281,21 +281,8 @@ defmodule Kabeam.Coverage do
         any = List.duplicate({:var, Patterns.anno(), :_}, arity)
         ok = {:atom, Patterns.anno(), :ok}
 
-        # Fails as it would without this clause.
-        list = List.foldr(args, {nil, anno}, &{:cons, anno, &1, &2})
-        error = Patterns.call(:erlang, :error, [{:atom, anno, :function_clause}, list], anno)
-        otherwise = {:clause, anno, args, [], [tracing(record), error]}
-
-        walked =
-          for {:clause, anno, patterns, guards, body} <- walked do
-            patterns =
-              for {var, pattern} <- Enum.zip(args, patterns), do: {:match, anno, var, pattern}
-
-            {:clause, anno, patterns, guards, [tracing(record) | body]}
-          end
-
         {[
-           {:function, anno, name, arity, walked ++ [otherwise]},
+           {:function, anno, name, arity, recording(walked, args, record, anno)},
            {:function, Patterns.anno(), helper, arity,
             [
               {:clause, Patterns.anno(), args, [], probe},
@@ -306,6 +293,50 @@ defmodule Kabeam.Coverage do
   end
 
   defp form(form, acc, _context), do: {[form], acc}
+
+  # Like a function, but the code that records is in another fun, as it needs the variables
+  # around this one.
+  defp walk_fun(clauses, acc, context, anno, build) do
+    {walked, {id, sites, number}} = walk(clauses, acc, context)
+    [{:clause, _, patterns, _, _} | _] = clauses
+    args = vars("arg#{number}_", length(patterns))
+
+    # Variables with the same name outside of the fun are others.
+    case probe(clauses, args, {id, sites, number + 1}, %{context | bound: MapSet.new()}) do
+      {[], acc} ->
+        {build.(walked), acc}
+
+      {probe, acc} ->
+        generated = Patterns.anno()
+        recorder = {:var, generated, :"_kabeam@f#{number}"}
+        fun = {:fun, generated, {:clauses, [{:clause, generated, args, [], probe}]}}
+        record = {:call, generated, recorder, args}
+
+        {{:block, generated,
+          [
+            {:match, generated, recorder, fun},
+            build.(recording(walked, args, record, anno))
+          ]}, acc}
+    end
+  end
+
+  # Clauses that call `record` with their arguments first, also if none matches.
+  defp recording(clauses, args, record, anno) do
+    # Fails as it would without this clause.
+    list = List.foldr(args, {nil, anno}, &{:cons, anno, &1, &2})
+    error = Patterns.call(:erlang, :error, [{:atom, anno, :function_clause}, list], anno)
+    otherwise = {:clause, anno, args, [], [tracing(record), error]}
+
+    clauses =
+      for {:clause, anno, patterns, guards, body} <- clauses do
+        patterns =
+          for {var, pattern} <- Enum.zip(args, patterns), do: {:match, anno, var, pattern}
+
+        {:clause, anno, patterns, guards, [tracing(record) | body]}
+      end
+
+    clauses ++ [otherwise]
+  end
 
   # Only when tracing, as passing on the arguments costs time.
   defp tracing(call), do: Patterns.when_tracing([call])
@@ -359,6 +390,12 @@ defmodule Kabeam.Coverage do
       {probe, acc} -> {{:block, anno, probe ++ [{:if, anno, walked}]}, acc}
     end
   end
+
+  defp walk({:fun, anno, {:clauses, clauses}}, acc, context),
+    do: walk_fun(clauses, acc, context, anno, &{:fun, anno, {:clauses, &1}})
+
+  defp walk({:named_fun, anno, name, clauses}, acc, context),
+    do: walk_fun(clauses, acc, context, anno, &{:named_fun, anno, name, &1})
 
   defp walk({:match, anno, pattern, value}, acc, context) do
     {value, acc} = walk(value, acc, context)

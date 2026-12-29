@@ -140,6 +140,41 @@ defmodule Kabeam.SetupTest do
     end
   end
 
+  # An application with a server, which is not linked to `setup/0`.
+  defmodule App do
+    use Application
+
+    @impl true
+    def start(_, _) do
+      child = %{id: SlowServer, start: {SlowServer, :start_link, []}, shutdown: :infinity}
+      Supervisor.start_link([child], strategy: :one_for_one)
+    end
+  end
+
+  defmodule WithApp do
+    use Kabeam.Target
+
+    def setup do
+      send(Kabeam.SetupTest, :setup)
+      {:ok, _} = Application.ensure_all_started(:kabeam_test_app)
+      Server.start_link()
+    end
+
+    def fuzz("app"), do: GenServer.call(SlowServer, "hang", :infinity)
+    def fuzz("loop"), do: Process.sleep(:infinity)
+    def fuzz(data), do: GenServer.call(Server, data)
+  end
+
+  defmodule Children do
+    use Kabeam.Target, unlinked: true, allow: [ArgumentError]
+    def fuzz(data), do: Kabeam.ToyLater.fail_later(data)
+  end
+
+  defmodule Unwatched do
+    use Kabeam.Target
+    def fuzz(data), do: Kabeam.ToyLater.fail_later(data)
+  end
+
   setup do
     %{level: level} = :logger.get_primary_config()
     :logger.set_primary_config(:level, :none)
@@ -210,6 +245,79 @@ defmodule Kabeam.SetupTest do
     end)
 
     refute :persistent_term.get(Lock)
+  end
+
+  test "an application that setup/0 has started is started again if it is busy" do
+    spec = [vsn: ~c"1", modules: [], registered: [], applications: [], mod: {App, []}]
+    :ok = :application.load({:application, :kabeam_test_app, spec})
+    on_exit(fn -> :application.unload(:kabeam_test_app) end)
+
+    with_setup(WithApp, fn ->
+      assert_received :setup
+      app = Process.whereis(SlowServer)
+
+      # Not if something else fails.
+      assert {:crash, :timeout, _, _} = Setup.run(WithApp, "loop", timeout: 50)
+      assert {:crash, :error, _, _} = Setup.run(WithApp, "crash", timeout: 50)
+      assert :ok = Setup.run(WithApp, "good", timeout: 50)
+      assert Process.whereis(SlowServer) == app
+
+      assert {:crash, :timeout, _, _} = Setup.run(WithApp, "app", timeout: 50)
+      assert :ok = Setup.run(WithApp, "good", timeout: 50)
+      assert Process.whereis(SlowServer) not in [nil, app]
+      assert :sys.get_state(SlowServer) == nil
+    end)
+
+    refute List.keymember?(Application.started_applications(), :kabeam_test_app, 0)
+  end
+
+  describe "a process that is not linked" do
+    test "is noticed when it fails, and not when it ends otherwise" do
+      with_setup(Children, fn ->
+        for data <- ["A", "K", "L", "x"],
+            do: assert(:ok = Setup.run(Children, data, await: true))
+
+        assert {:crash, :error, %RuntimeError{message: "later"}, [_ | _]} =
+                 Setup.run(Children, "F", await: true)
+
+        assert [] = Setup.late()
+      end)
+    end
+
+    test "counts for the input that has started it" do
+      with_setup(Children, fn ->
+        assert :ok = Setup.run(Children, "F1", [])
+        assert :ok = Setup.run(Children, "x", await: true)
+        assert :ok = Setup.await_left([])
+        assert :ok = Setup.run(Children, "y", [])
+        assert [{"F1", {:crash, :error, %RuntimeError{}, _}}] = Setup.late()
+        assert [] = Setup.late()
+      end)
+    end
+
+    test "is ignored without the option :unlinked" do
+      with_setup(Unwatched, fn ->
+        assert :ok = Setup.run(Unwatched, "F", await: true)
+        assert [] = Setup.late()
+      end)
+    end
+  end
+
+  test "the journal has the current input, and is removed at the end" do
+    path = Path.join(System.tmp_dir!(), "kabeam-#{System.unique_integer([:positive])}")
+    parent = self()
+
+    Setup.with_setup(Unlinked, [journal: path], fn -> :ok end, fn ->
+      for data <- ["a longer one", "good", ""] do
+        assert :ok = Setup.run(Unlinked, data, [])
+        send(parent, Kabeam.Journal.read(path))
+      end
+    end)
+
+    assert_received "a longer one"
+    assert_received "good"
+    assert_received ""
+    assert Kabeam.Journal.read(path) == nil
   end
 
   test "the memory limit leaves out all that setup/0 starts, also the second time" do

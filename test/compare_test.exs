@@ -19,6 +19,11 @@ defmodule Kabeam.CompareTest do
     def fuzz(data), do: Toy.pattern(data)
   end
 
+  defmodule InFn do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.in_fn(data)
+  end
+
   defp fuzz(target),
     do: Engine.run(target, modules: [Toy], seed: 1, runs: 100_000, quiet: true)
 
@@ -43,7 +48,27 @@ defmodule Kabeam.CompareTest do
     assert crc == :erlang.crc32(body)
   end
 
+  test "a pattern of an anonymous function is solved" do
+    assert %{findings: [%{message: message}]} = fuzz(InFn)
+    assert message =~ "in fn"
+  end
+
   describe "instrumented code" do
+    test "anonymous functions match the same, and fail the same" do
+      values = [nil, 1, 501, 1234, "", "ab", "abc", "xyz", <<1, 2, "x">>, <<1>>, {1, 2}]
+      {:module, _} = reload(Toy)
+      run = fn -> for a <- values, b <- values, do: Toy.fns(a, b) end
+      expected = run.()
+      Coverage.instrument([Toy])
+      assert expected == run.()
+      assert {^expected, [_ | _]} = Compare.trace(run)
+
+      # Also if no clause matches, with values from around the function.
+      pairs = pairs(fn -> Toy.fns("abx", "xyz") end)
+      assert {:equal, "abx", "abc"} in pairs
+      assert {:equal, "abx", "xyz"} in pairs
+    end
+
     test "matches the same, and fails the same" do
       values =
         [nil, 1, 501, "", "ab", "abc", "abx", "x", <<1, 2, "x">>, <<1, ?x, "tail">>] ++

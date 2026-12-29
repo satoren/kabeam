@@ -30,7 +30,9 @@ defmodule Fuzz.Parser do
 end
 ```
 
-Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again. If such a server is still busy after an input that hangs, it is started again, too.
+Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again. If such a server is still busy after an input that hangs, it is started again, too. So are the applications that `setup/0` started, if one of them is still busy.
+
+A crash in a process that the code starts without a link is only logged by default, as some code does that on purpose. To report it, add `unlinked: true` to the options of the target.
 
 ### Files
 
@@ -57,6 +59,8 @@ Start servers or applications that the code needs in an optional `setup/0`. If a
 | `mix fuzz.coverage NAME` | Shows the lines of the branches that the seeds and the corpus do not reach |
 
 `mix fuzz.run NAME --jobs 4` fuzzes in four OS processes that share the corpus. The first finding stops all of them. With `--keep-going`, they go on, and only the first process that finds a bug minimizes and reports it.
+
+If the code uses a NIF, add `--isolate`. A crash in a NIF takes down the whole VM, so this fuzzes in a VM of its own, and saves the input that it was running as `vm_crash-...`.
 
 See `mix help fuzz.run` and so on for the options.
 
@@ -183,19 +187,20 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 
 - Modules of kernel, stdlib and compiler are not instrumented, because the VM refuses to replace them.
 - One process runs one input at a time. `--jobs N` uses several OS processes.
-- Comparisons in the patterns and guards of `fn`, `receive`, `try` and comprehensions are not recorded. Only their literals are used, from the dictionary.
-- `and`, `or` and conditions inside guards do not count as branches of their own.
-- A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
+- Comparisons in the patterns and guards of `receive`, `try` and comprehensions are not recorded. Only their literals are used, from the dictionary.
+- Conditions inside guards do not count as branches of their own, and neither do `andalso` and `orelse` in Erlang.
+- A crash in a NIF takes down the whole VM. The input is only saved with `--isolate`, which makes very fast targets slower, and it is not minimized. With `--keep-going`, only the other processes of `--jobs` go on. Modules that load a NIF are not instrumented.
 - A leak of atoms or processes stops the run even with `--keep-going`, because going on would fill a table of the VM and kill it.
 - Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug. For a hang, the function that loops counts, or all functions of the recursion. So two hangs in the same recursion are reported as one until the first is fixed.
-- A heap blowup leaves no stack trace, so only the first one per run is reported, also with `--jobs`.
+- A heap blowup in the process of the input leaves no stack trace, so only the first one per run is reported, also with `--jobs`. In a process that the target starts, two that have a function in common are reported as one.
 - An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
 - A process leak is reported when 10,000 processes that the target started are left and do not end within 10 seconds. Fewer are not reported.
-- `--memory 0` is no limit. Otherwise it counts for each process on its own, also for those that the target starts, but not for what `setup/0` and its supervisors start. For those that the target starts, large binaries do not count. If one that is not linked to the target exceeds it, it is killed without a finding.
+- `--memory 0` is no limit. Otherwise it counts for each process on its own, also for those that the target starts, but not for what `setup/0` and its supervisors start. For those that the target starts, large binaries do not count.
 - Before OTP 27, the memory limit does not count large binaries, which live outside the heap.
-- A crash in another process started by the target is only detected if that process is linked.
-- After a hang, only what is linked to `setup/0` is started again. An application that it started may still be busy, and let other inputs hang as well. If the target catches the timeout of a call itself, the hang is only noticed when a later input fails because of it.
-- One input is not enough to reproduce a leak, so replaying it prints `OK`.
+- A crash in another process started by the target is only detected if that process is linked, or with `unlinked: true`. That also reports crashes that the target handles with a monitor, and does not include processes that a server or supervisor from `setup/0` starts.
+- A process that is not linked can fail while later inputs run. It is not always known which input has started it, such as if the one in between has ended. Then the current input is reported.
+- After a hang, only what is linked to `setup/0` and the applications that it started are started again. One that was running before, as in `mix test`, may still be busy, and let other inputs hang as well. If the target catches the timeout of a call itself, the hang is only noticed when a later input fails because of it.
+- One input is not enough to reproduce an atom leak, so replaying it only says so and does not fail. For a process leak, the input runs several times.
 
 ## Development
 

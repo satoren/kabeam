@@ -16,6 +16,9 @@ defmodule Kabeam.Shrink do
   """
   def run(target, data, crash, opts, deadline) do
     signature = Runner.signature(crash, opts[:modules])
+    # Such a process may fail long after the input has returned.
+    await? = Setup.watching?() or match?({:crash, :killed, :child, _}, crash)
+    opts = [await: await?] ++ opts
 
     retry = fn candidate ->
       with {:crash, _, _, _} = crash <- Setup.run(target, candidate, opts),
