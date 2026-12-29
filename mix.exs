@@ -23,11 +23,14 @@ defmodule Kabeam.MixProject do
   end
 
   defp package do
-    [licenses: ["Apache-2.0"], links: %{"GitHub" => @source_url}]
+    [
+      licenses: ["Apache-2.0"],
+      links: %{"GitHub" => @source_url, "Changelog" => @source_url <> "/blob/main/CHANGELOG.md"}
+    ]
   end
 
   defp docs do
-    [main: "readme", extras: ["README.md", "LICENSE"], source_ref: "v#{@version}"]
+    [main: "readme", extras: ["README.md", "CHANGELOG.md", "LICENSE"], source_ref: "v#{@version}"]
   end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]

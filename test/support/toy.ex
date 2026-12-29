@@ -225,6 +225,21 @@ defmodule Kabeam.Toy do
 
   def safe(data), do: byte_size(data)
 
+  def existing_atom(data) do
+    atom = String.to_existing_atom(data)
+
+    cond do
+      atom == :kabeam_compared -> 1
+      atom in [:kabeam_listed, :kabeam_member] -> 2
+      true -> matched_atom(atom)
+    end
+  rescue
+    ArgumentError -> :no
+  end
+
+  defp matched_atom(:kabeam_matched), do: raise("matched")
+  defp matched_atom(_), do: :kabeam_returned
+
   # The size does not matter for the coverage, only for the crash.
   def padded("xxxxxxxx" <> _ = data, crashing) do
     if String.contains?(data, "KEY") do
@@ -236,13 +251,4 @@ defmodule Kabeam.Toy do
   end
 
   def padded(_, _), do: :no
-
-  # Each value that is put right shows another one that is wrong.
-  for n <- 0..199 do
-    def chain(unquote(n), <<crc::32, rest::binary>>) do
-      if crc == :erlang.crc32(<<unquote(n)>>), do: chain(unquote(n + 1), rest), else: :no
-    end
-  end
-
-  def chain(_, _), do: :no
 end

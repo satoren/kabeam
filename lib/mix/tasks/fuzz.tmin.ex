@@ -24,8 +24,12 @@ defmodule Mix.Tasks.Fuzz.Tmin do
           :ok ->
             Mix.raise("#{input} does not fail")
 
-          {smaller, crash, path} ->
-            report(data, smaller, crash, path, Kabeam.Runner.describe(target, smaller, opts))
+          {smaller, crash, path, note} ->
+            report(data, smaller, crash, path)
+            if note, do: Mix.shell().info(note)
+            # Last, as `setup/0` runs once more, and may be slow.
+            description = Kabeam.Setup.describe_alone(target, smaller, opts)
+            if description, do: Mix.shell().info(description)
         end
 
       _ ->
@@ -33,10 +37,9 @@ defmodule Mix.Tasks.Fuzz.Tmin do
     end
   end
 
-  defp report(data, smaller, crash, path, description) do
+  defp report(data, smaller, crash, path) do
     Mix.shell().info(Kabeam.Runner.format(crash))
     Mix.shell().info("#{byte_size(data)} -> #{byte_size(smaller)} bytes: #{inspect(smaller)}")
-    if description, do: Mix.shell().info(description)
     Mix.shell().info("saved: #{path}")
   end
 end

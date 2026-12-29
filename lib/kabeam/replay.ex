@@ -21,6 +21,9 @@ defmodule Kabeam.Replay do
     * `:timeout` - limit per input in milliseconds (default: 1000)
     * `:memory` - heap limit per input in MB (default: 256)
 
+  Do not make the test case `async`: `:memory` also limits processes that other tests start
+  at the same time.
+
   Use the limits that you fuzz with, or a hang that was found with a lower one passes.
   """
 
@@ -63,9 +66,9 @@ defmodule Kabeam.Replay do
   def run(name, opts \\ []) do
     target = load(name)
     dirs = if opts[:corpus], do: ["seeds", "artifacts", "corpus"], else: ["seeds", "artifacts"]
-    files = Enum.flat_map(dirs, &Kabeam.Engine.list_dir(Path.join(["fuzz", &1, name])))
+    files = Enum.flat_map(dirs, &Kabeam.Files.list(Path.join(["fuzz", &1, name])))
 
-    Setup.with_setup(target, fn -> :ok end, fn ->
+    Setup.with_setup(target, opts, fn -> :ok end, fn ->
       for file <- files, message = failure(target, File.read!(file), opts), do: {file, message}
     end)
   end
@@ -76,7 +79,7 @@ defmodule Kabeam.Replay do
         nil
 
       crash ->
-        [Runner.format(crash), Runner.describe(target, data, opts)]
+        [Runner.format(crash), Setup.describe(target, data, opts)]
         |> Enum.reject(&is_nil/1)
         |> Enum.join("\n")
     end

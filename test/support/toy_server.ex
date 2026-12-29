@@ -24,3 +24,29 @@ defmodule Kabeam.ToyServer do
   @impl true
   def handle_cast(:stop, _state), do: raise("stopped later")
 end
+
+defmodule Kabeam.BusyServer do
+  @moduledoc false
+  use GenServer
+
+  # Neither the end of the supervisor nor a request to stop reaches it while it is busy.
+  def start_supervised do
+    child = %{id: __MODULE__, start: {__MODULE__, :start_link, []}}
+    Supervisor.start_link([child], strategy: :one_for_one)
+  end
+
+  def start_link, do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+  def handle(data, timeout \\ 5_000), do: GenServer.call(__MODULE__, data, timeout)
+
+  @impl true
+  def init(_) do
+    Process.flag(:trap_exit, true)
+    {:ok, nil}
+  end
+
+  @impl true
+  def handle_call(data, _from, state) do
+    if String.contains?(data, "H"), do: Process.sleep(:infinity)
+    {:reply, :ok, state}
+  end
+end

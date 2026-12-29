@@ -514,10 +514,10 @@ defmodule Kabeam.Coverage do
   ## Dictionary: literals in the code are good guesses for magic values.
 
   defp tokens(forms) do
-    forms
-    |> Enum.filter(&match?({:function, _, _, _, _}, &1))
-    |> literals([])
-    |> Enum.uniq()
+    functions =
+      Enum.filter(forms, &(match?({:function, _, _, _, _}, &1) and elem(&1, 2) != :__info__))
+
+    Enum.uniq(literals(functions, []) ++ atoms(functions, []))
   end
 
   defp literals({:string, _, chars}, acc) when is_list(chars) do
@@ -536,4 +536,51 @@ defmodule Kabeam.Coverage do
   defp literals(tuple, acc) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> literals(acc)
   defp literals([head | tail], acc), do: literals(tail, literals(head, acc))
   defp literals(_other, acc), do: acc
+
+  # They are in nearly every module and say nothing about the input.
+  @common_atoms [nil, true, false, :ok, :error, :exit, :throw, :undefined]
+
+  # The input can become an atom, such as with `String.to_existing_atom/1`. Only those that
+  # something is matched or compared with, as code is full of others.
+  defp atoms({:clause, _, patterns, guards, body}, acc),
+    do: atoms(body, compared([patterns, guards], acc))
+
+  defp atoms({:match, _, pattern, value}, acc), do: atoms(value, compared(pattern, acc))
+
+  defp atoms({:op, _, op, left, right}, acc) when op in @comparisons,
+    do: atoms([left, right], operand(right, operand(left, acc)))
+
+  defp atoms({:call, _, {:remote, _, {:atom, _, m}, {:atom, _, f}}, args}, acc) do
+    acc =
+      if is_map_key(Compare.calls(), {m, f, length(args)}),
+        do: Enum.reduce(args, acc, &operand/2),
+        else: acc
+
+    atoms(args, acc)
+  end
+
+  defp atoms(tuple, acc) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> atoms(acc)
+  defp atoms([head | tail], acc), do: atoms(tail, atoms(head, acc))
+  defp atoms(_other, acc), do: acc
+
+  # An atom, or a list of them.
+  defp operand({:atom, _, _} = atom, acc), do: compared(atom, acc)
+  defp operand({:cons, _, head, tail}, acc), do: operand(tail, operand(head, acc))
+  defp operand(_other, acc), do: acc
+
+  # All atoms in a pattern or guard, except for names of functions and fields.
+  defp compared({:atom, _, atom}, acc) do
+    name = Atom.to_string(atom)
+
+    if atom in @common_atoms or name == "" or byte_size(name) > 64 or
+         String.starts_with?(name, ["_", "Elixir."]),
+       do: acc,
+       else: [name | acc]
+  end
+
+  defp compared({:call, _, _function, args}, acc), do: compared(args, acc)
+  defp compared({:record_field, _, _name, value}, acc), do: compared(value, acc)
+  defp compared(tuple, acc) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> compared(acc)
+  defp compared([head | tail], acc), do: compared(tail, compared(head, acc))
+  defp compared(_other, acc), do: acc
 end

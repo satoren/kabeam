@@ -17,7 +17,7 @@ defmodule Mix.Tasks.Fuzz.List do
   defp print(name) do
     counts =
       for dir <- ["seeds", "corpus", "artifacts"],
-          do: "  #{dir}: #{length(Kabeam.Engine.list_dir(Path.join(["fuzz", dir, name])))}"
+          do: "  #{dir}: #{length(Kabeam.Files.list(Path.join(["fuzz", dir, name])))}"
 
     Mix.shell().info("#{name}#{counts}")
   end

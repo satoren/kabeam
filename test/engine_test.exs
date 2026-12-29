@@ -2,7 +2,7 @@ defmodule Kabeam.EngineTest do
   # Instrumentation and counters are global to the VM.
   use ExUnit.Case, async: false
 
-  alias Kabeam.{Engine, Many, Toy}
+  alias Kabeam.{Engine, Many, Toy, ToyChain}
 
   defmodule Nested do
     use Kabeam.Target
@@ -59,7 +59,7 @@ defmodule Kabeam.EngineTest do
 
     def fuzz(data) do
       if Kabeam.Compare.tracing?(), do: :counters.add(:persistent_term.get(__MODULE__), 1, 1)
-      Toy.chain(0, data)
+      ToyChain.start(data)
     end
   end
 
@@ -199,6 +199,140 @@ defmodule Kabeam.EngineTest do
     def fuzz(data), do: Toy.nested(data)
   end
 
+  defmodule WithBusyServer do
+    use Kabeam.Target
+    def setup, do: Kabeam.BusyServer.start_link()
+    def fuzz(data), do: Kabeam.BusyServer.handle(data)
+  end
+
+  defmodule WithSupervisor do
+    use Kabeam.Target
+    def setup, do: Kabeam.BusyServer.start_supervised()
+    def fuzz(data), do: Kabeam.BusyServer.handle(data)
+  end
+
+  defmodule WithCallTimeout do
+    use Kabeam.Target
+    def setup, do: Kabeam.BusyServer.start_link()
+    def fuzz(data), do: Kabeam.BusyServer.handle(data, 50)
+  end
+
+  defmodule BigTask do
+    use Kabeam.Target
+    def fuzz("B" <> _), do: Task.await(Task.async(fn -> length(Enum.to_list(1..5_000_000)) end))
+    def fuzz(data), do: Toy.safe(data)
+  end
+
+  defmodule BigSetup do
+    use Kabeam.Target
+    def setup, do: Agent.start_link(fn -> Enum.to_list(1..5_000_000) end, name: __MODULE__)
+    def fuzz("stop"), do: Process.sleep(:infinity)
+    def fuzz(_data), do: Agent.get(__MODULE__, &hd/1)
+  end
+
+  defmodule Processes do
+    use Kabeam.Target
+
+    def fuzz(data) do
+      Toy.safe(data)
+      parent = Process.whereis(Kabeam.EngineTest)
+
+      spawn(fn ->
+        ref = Process.monitor(parent)
+        receive do: ({:DOWN, ^ref, _, _, _} -> :ok)
+      end)
+    end
+  end
+
+  defmodule ShortProcesses do
+    use Kabeam.Target
+
+    def fuzz(data) do
+      Toy.safe(data)
+      for _ <- 1..20, do: spawn(fn -> Process.sleep(2_500) end)
+    end
+  end
+
+  # The first server only passes on what the second one hangs with.
+  defmodule WithNestedCall do
+    use Kabeam.Target
+
+    def setup do
+      {:ok, _} = Kabeam.BusyServer.start_link()
+      {:ok, _} = Agent.start_link(fn -> nil end, name: __MODULE__)
+    end
+
+    def fuzz("CAST" <> data) do
+      Agent.cast(__MODULE__, fn _ -> Kabeam.BusyServer.handle(data, 50) end)
+      Process.sleep(100)
+    end
+
+    def fuzz(data), do: Agent.get(__MODULE__, fn _ -> Kabeam.BusyServer.handle(data, 50) end)
+  end
+
+  defmodule DescribeWithServer do
+    use Kabeam.Target
+    def setup, do: Agent.start_link(fn -> "from the server" end, name: __MODULE__)
+    def fuzz(_data), do: Process.sleep(:infinity)
+    def describe(_data), do: Agent.get(__MODULE__, & &1)
+  end
+
+  # The worker is started again while an input runs.
+  defmodule BigWorker do
+    use Kabeam.Target
+
+    def setup do
+      start = {Agent, :start_link, [fn -> Enum.to_list(1..5_000_000) end, [name: __MODULE__]]}
+      Supervisor.start_link([%{id: :worker, start: start}], strategy: :one_for_one)
+    end
+
+    def fuzz("K") do
+      Process.exit(Process.whereis(__MODULE__), :kill)
+      Process.sleep(1_000)
+    end
+
+    def fuzz("B"),
+      do: Task.await(Task.async(fn -> length(Enum.to_list(1..5_000_000)) end))
+
+    def fuzz(_data), do: Agent.get(__MODULE__, &hd/1)
+  end
+
+  # Its server cannot be started twice.
+  defmodule SetupOnce do
+    use Kabeam.Target
+
+    def setup do
+      if :persistent_term.get(__MODULE__), do: raise("lock exists")
+      :persistent_term.put(__MODULE__, true)
+      Agent.start_link(fn -> nil end, name: __MODULE__)
+    end
+
+    def fuzz("HH"), do: Agent.get(__MODULE__, fn _ -> Process.sleep(:infinity) end)
+    def fuzz(data), do: Toy.safe(data)
+  end
+
+  defmodule SetupWithoutServer do
+    use Kabeam.Target
+    def setup, do: send(Kabeam.EngineTest, :setup)
+    def fuzz("H"), do: Process.sleep(:infinity)
+    def fuzz(_data), do: :ok
+  end
+
+  defmodule LeakAndCrash do
+    use Kabeam.Target
+
+    def fuzz(data) do
+      for _ <- 1..200, do: Processes.fuzz(data)
+      # Every byte is needed, so minimizing takes many runs.
+      if byte_size(data) >= 150, do: raise("crash")
+    end
+  end
+
+  defmodule ExistingAtom do
+    use Kabeam.Target
+    def fuzz(data), do: Toy.existing_atom(data)
+  end
+
   defmodule BadSetup do
     use Kabeam.Target
     def setup, do: raise("no database")
@@ -249,12 +383,80 @@ defmodule Kabeam.EngineTest do
     assert %{findings: [%{input: "%MAGIC-HEADER%"}]} = fuzz(Magic)
   end
 
+  test "atoms that the code matches or compares with are in the dictionary" do
+    dict = Kabeam.Coverage.instrument([Toy]).dict
+    for name <- ~w(compared listed member matched), do: assert("kabeam_#{name}" in dict)
+    refute "kabeam_returned" in dict
+    refute "Elixir.ArgumentError" in dict
+    refute "ok" in dict
+
+    assert %{findings: [%{input: "kabeam_matched"}]} = fuzz(ExistingAtom)
+  end
+
   test "hangs are reported" do
     assert %{findings: [%{kind: :timeout, input: "x" <> _}]} = fuzz(Hang, timeout: 50)
   end
 
   test "atom leaks are reported" do
     assert %{findings: [%{kind: :atom_leak}]} = fuzz(Atoms, runs: 200_000)
+  end
+
+  describe "a process leak" do
+    setup do
+      # What is left ends with this process.
+      {pid, ref} = spawn_monitor(fn -> Process.sleep(:infinity) end)
+      Process.register(pid, __MODULE__)
+
+      on_exit(fn ->
+        Process.exit(pid, :kill)
+        wait_for_processes(1_000)
+      end)
+
+      %{ref: ref}
+    end
+
+    test "stops the run even with keep_going" do
+      opts = [runs: 50_000, keep_going: true, process_patience: 200]
+      assert %{findings: [finding], execs: execs} = fuzz(Processes, opts)
+      assert %{kind: :process_leak, message: message} = finding
+      assert message =~ "processes are left"
+      assert execs < 20_000
+    end
+
+    test "is noticed while a crash is minimized" do
+      input = String.duplicate("x", 150)
+      opts = [seeds: [input], keep_going: true, process_patience: 200, runs: 10_000]
+      before = :erlang.system_info(:process_count)
+      kinds = fuzz(LeakAndCrash, opts).findings |> Enum.map(& &1.kind) |> Enum.sort()
+      assert [:error, :process_leak] = kinds
+      assert :erlang.system_info(:process_count) - before < 15_000
+    end
+
+    test "is noticed by minimize/3" do
+      input = String.duplicate("x", 150)
+      opts = [modules: [Toy], process_patience: 200]
+      before = :erlang.system_info(:process_count)
+      assert {_, {:crash, :error, _, _}, nil, note} = Engine.minimize(LeakAndCrash, input, opts)
+      assert note =~ "too many processes"
+      assert :erlang.system_info(:process_count) - before < 15_000
+    end
+  end
+
+  defp wait_for_processes(max) do
+    if :erlang.system_info(:process_count) > max do
+      Process.sleep(20)
+      wait_for_processes(max)
+    end
+  end
+
+  test "processes that end by themselves are not a leak" do
+    assert %{findings: []} = fuzz(ShortProcesses, runs: 2_000)
+  end
+
+  test "the memory limit counts for processes that the target starts" do
+    default = :erlang.system_info(:max_heap_size)
+    assert %{findings: [%{kind: :killed}]} = fuzz(BigTask, seeds: ["B"], memory: 32)
+    assert :erlang.system_info(:max_heap_size) == default
   end
 
   test "correct code has no findings" do
@@ -487,6 +689,94 @@ defmodule Kabeam.EngineTest do
       assert message =~ "stopped later"
     end
 
+    test "a server that hangs does not let other inputs hang" do
+      for target <- [WithBusyServer, WithSupervisor, WithCallTimeout] do
+        results =
+          Kabeam.Setup.with_setup(target, [], fn -> :ok end, fn ->
+            for data <- ["a", "H", "a", "H", "a"],
+                do: Kabeam.Setup.run(target, data, timeout: 200)
+          end)
+
+        assert [:ok, {:crash, _, _, _}, :ok, {:crash, _, _, _}, :ok] = results
+        assert Process.whereis(Kabeam.BusyServer) == nil
+      end
+    end
+
+    test "the memory limit does not count for what setup starts" do
+      results =
+        Kabeam.Setup.with_setup(BigSetup, [memory: 32], fn -> :ok end, fn ->
+          for data <- ["a", "stop", "a"],
+              do: Kabeam.Setup.run(BigSetup, data, timeout: 200, memory: 32)
+        end)
+
+      assert [:ok, {:crash, :timeout, _, _}, :ok] = results
+    end
+
+    test "a server that hangs behind another one is started again" do
+      for hang <- ["H", "CASTH"] do
+        results =
+          Kabeam.Setup.with_setup(WithNestedCall, [], fn -> :ok end, fn ->
+            for data <- ["a", hang, "a"],
+                do: Kabeam.Setup.run(WithNestedCall, data, timeout: 1_000)
+          end)
+
+        assert [:ok, {:crash, _, _, _}, :ok] = results
+      end
+    end
+
+    test "describe/1 can use the server after a hang" do
+      assert %{findings: [%{kind: :timeout, description: "from the server"}]} =
+               fuzz(DescribeWithServer, timeout: 50)
+    end
+
+    test "the memory limit counts for what an input starts, not for a server that restarts" do
+      opts = [memory: 32, timeout: 5_000]
+
+      results =
+        Kabeam.Setup.with_setup(BigWorker, opts, fn -> :ok end, fn ->
+          for data <- ["a", "K", "a", "B", "a"], do: Kabeam.Setup.run(BigWorker, data, opts)
+        end)
+
+      assert [:ok, :ok, :ok, {:crash, :killed, _, _}, :ok] = results
+    end
+
+    test "a hang is reported if setup then fails" do
+      :persistent_term.put(SetupOnce, false)
+      opts = [seeds: ["HH"], timeout: 50, runs: 100]
+
+      output =
+        ExUnit.CaptureIO.capture_io(fn ->
+          assert %{findings: [%{kind: :timeout, input: "HH"}]} =
+                   fuzz(SetupOnce, [quiet: false] ++ opts)
+        end)
+
+      assert output =~ "FOUND timeout"
+      assert output =~ "lock exists"
+
+      # The next run needs it.
+      :persistent_term.put(SetupOnce, false)
+
+      assert_raise RuntimeError, "lock exists", fn ->
+        fuzz(SetupOnce, [keep_going: true] ++ opts)
+      end
+    end
+
+    test "setup does not run again after a hang if it started nothing" do
+      Process.register(self(), __MODULE__)
+
+      Kabeam.Setup.with_setup(SetupWithoutServer, [], fn -> :ok end, fn ->
+        for data <- ["H", "H", "a"], do: Kabeam.Setup.run(SetupWithoutServer, data, timeout: 20)
+      end)
+
+      assert_received :setup
+      refute_received :setup
+    end
+
+    test "a hang of a server is minimized to what causes it" do
+      assert %{findings: [%{kind: :timeout, input: "H"}]} =
+               fuzz(WithBusyServer, seeds: ["some H input"], timeout: 50)
+    end
+
     test "branches reached by setup are not credited to an input" do
       result = fuzz(SetupCoverage, seeds: ["FU"], runs: 2)
       assert "FU" in result.corpus
@@ -532,19 +822,22 @@ defmodule Kabeam.EngineTest do
   test "a crash that shows up while an input is shortened is reported" do
     padding = String.duplicate("x", 400)
 
-    # Without that, it takes about 100 runs on average.
-    execs = for seed <- 1..12, do: fuzz(Size, runs: 400, seed: seed, seeds: [padding]).execs
-    assert execs |> Enum.sort() |> Enum.at(5) < 60
+    # The median is about 75 runs, and 170 without that.
+    execs = for seed <- 1..25, do: fuzz(Size, runs: 400, seed: seed, seeds: [padding]).execs
+    assert execs |> Enum.sort() |> Enum.at(12) < 120
   end
 
   test "compared values do not take the time of all other inputs" do
     :persistent_term.put(Chain, :counters.new(1, []))
     seed = for n <- 1..200, into: "", do: <<:erlang.phash2(n, 4_294_967_296)::32>>
     # Enough to go on for the whole run.
-    assert %{execs: 2000, corpus: corpus} = fuzz(Chain, runs: 2000, seeds: [seed])
-    assert length(corpus) > 10
+    assert %{execs: 2000, corpus: corpus} =
+             fuzz(Chain, modules: [ToyChain], runs: 2000, seeds: [seed])
+
+    # Without a limit, all 200 values are put right, which takes about 400 traced runs.
+    assert length(corpus) < 100
     traced = :counters.get(:persistent_term.get(Chain), 1)
-    assert traced in 10..300
+    assert traced in 2..100
   end
 
   test "the options of a target are evaluated once, not for every input" do

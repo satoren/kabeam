@@ -17,7 +17,7 @@ defmodule Mix.Tasks.Fuzz.Coverage do
       {opts, [name]} ->
         {target, defaults} = Kabeam.CLI.load(name)
         dirs = [defaults[:seeds_dir], defaults[:corpus_dir]]
-        files = Enum.flat_map(dirs, &Kabeam.Engine.list_dir/1)
+        files = Enum.flat_map(dirs, &Kabeam.Files.list/1)
         if files == [], do: Mix.raise("no inputs in #{Enum.join(dirs, " or ")}")
 
         target

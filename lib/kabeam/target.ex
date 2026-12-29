@@ -11,7 +11,9 @@ defmodule Kabeam.Target do
 
   An optional `setup/0` runs once before fuzzing, for example to start a server
   with `start_link`. If an input crashes that server, it is reported and `setup/0`
-  runs again, so it must be able to run more than once.
+  runs again, so it must be able to run more than once. If the server is still busy
+  after an input that hangs, it is ended and started again in the same way. This does
+  not include what is not linked to `setup/0`, such as an application that it starts.
 
   An optional `describe/1` shows what an input means to the target. It is called
   when an input is reported, and matters most when `fuzz/1` turns the bytes into
