@@ -9,7 +9,7 @@ The name is *kabi* (カビ, Japanese for mold, which is fuzzy) + BEAM, the Erlan
 Add it to the `mix.exs` of the project you want to fuzz:
 
 ```elixir
-{:kabeam, "~> 0.5", only: [:dev, :test], runtime: false}
+{:kabeam, "~> 0.6", only: [:dev, :test], runtime: false}
 ```
 
 ```sh
@@ -207,7 +207,7 @@ mix deps.get && mix docs   # writes the documentation to doc/
 To release, set `@version` in `mix.exs`, name the version in `CHANGELOG.md`, merge that into `main`, and push a tag:
 
 ```sh
-git tag v0.5.0 && git push origin v0.5.0
+git tag v0.6.0 && git push origin v0.6.0
 ```
 
 The release workflow runs the tests and publishes to Hex. It needs no key: the package on hex.pm has a workload identity for this repository, `release.yml` and the `hex` environment. If the package requires approval, a maintainer then approves the staged release on hex.pm.

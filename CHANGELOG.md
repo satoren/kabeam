@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - If a server that `setup/0` started is still busy after an input that hangs, `setup/0` runs again. Before, a server that was still busy let every other input hang as well, and the finding was minimized to an input that did not cause it.
 - `--memory` also limits the processes that a target starts.
