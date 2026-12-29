@@ -106,6 +106,20 @@ defmodule Kabeam.Compare do
     :error, _ -> false
   end
 
+  # Calls `record` with the messages that wait for a `receive`.
+  @doc false
+  def mailbox(record) do
+    {:messages, messages} = :erlang.process_info(self(), :messages)
+    record_messages(record, messages, @elements)
+  end
+
+  defp record_messages(record, [message | rest], count) when count > 0 do
+    record.(message)
+    record_messages(record, rest, count - 1)
+  end
+
+  defp record_messages(_record, _messages, _count), do: :ok
+
   @doc false
   def tracing?, do: :persistent_term.get(@key)
 

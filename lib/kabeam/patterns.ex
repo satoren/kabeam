@@ -44,6 +44,56 @@ defmodule Kabeam.Patterns do
       else: {[when_probing(site(module, number), probes)], number + 1}
   end
 
+  @doc """
+  The same for the elements of `subject`, a variable, in a comprehension:
+
+      [case V of Loose -> record(...); _ -> ok end || V <- Subject]
+      [record(...) || Loose <= Subject]
+  """
+  def generator(type, {:bin, _, _} = pattern, subject, module, number)
+      when type in [:b_generate, :b_generate_strict] do
+    # How long each element is depends on the pattern, and the looser one has the same length.
+    state = %{names: %{}, bound: MapSet.new(), logs: [], module: module, number: number}
+    {loose, state} = loosen(pattern, state)
+
+    if state.logs == [] do
+      {[], state.number}
+    else
+      logs = when_probing(site(module, state.number), Enum.reverse(state.logs))
+      {[each({:b_generate, anno(), loose, subject}, logs)], state.number + 1}
+    end
+  catch
+    :unsupported -> {[], number}
+  end
+
+  def generator(type, {:map_field_exact, _, key, value}, subject, module, number)
+      when type in [:m_generate, :m_generate_strict],
+      do: elements([key, value], call(:maps, :to_list, [subject]), module, number)
+
+  def generator(type, pattern, subject, module, number)
+      when type in [:generate, :generate_strict],
+      do: elements([pattern], subject, module, number)
+
+  def generator(_type, _pattern, _subject, _module, number), do: {[], number}
+
+  defp elements(patterns, subject, module, number) do
+    vars =
+      for {_, index} <- Enum.with_index(patterns),
+          do: {:var, anno(), :"_kabeam@e#{number}_#{index}"}
+
+    element = with [_, _] <- vars, do: tuple(vars), else: ([var] -> var)
+    clause = {:clause, anno(), patterns, [], []}
+
+    case probe([clause], vars, MapSet.new(), module, number + 1) do
+      {[], number} -> {[], number}
+      {[probe], number} -> {[each({:generate, anno(), element, subject}, probe)], number}
+    end
+  end
+
+  # It may not even be a list. The original then fails as it should.
+  defp each(generator, probe),
+    do: when_tracing([ignore_errors({:lc, anno(), probe, [generator]})])
+
   @doc "The names of the variables in `form`."
   def names(form), do: form |> names([]) |> MapSet.new()
 

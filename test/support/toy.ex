@@ -144,42 +144,6 @@ defmodule Kabeam.Toy do
   defp tag(<<_::8, 0xCAFEBABE::32, _::binary>>), do: raise("pattern")
   defp tag(_), do: :no
 
-  # The same in an anonymous function, with a value from around it.
-  def in_fn(data) do
-    key = :erlang.phash2({__MODULE__, :key}, 0xFFFFFFFF)
-
-    check = fn
-      <<^key::32, _::binary>> -> raise "in fn"
-      _ -> :no
-    end
-
-    check.(data)
-  end
-
-  # Shadowed variables, nested and recursive ones, and no clause that matches.
-  def fns(a, b) do
-    x = b
-
-    [
-      Enum.map([a, b], fn
-        ^x -> 1
-        <<n, x::binary-size(n), _::binary>> -> x
-        x when x > 500 -> (fn y when y == x or y == b -> {x, y} end).(a)
-        _ -> 0
-      end),
-      Enum.reduce([a, b], 0, fn
-        "abc", acc -> [acc]
-        ^a, acc when acc != 1234 -> {a, acc}
-        _, acc -> acc
-      end),
-      try do
-        (fn "xyz", ^b -> x end).(a, b)
-      rescue
-        e in FunctionClauseError -> {e.module, e.arity}
-      end
-    ]
-  end
-
   # Memory runs out in a process that nothing is linked to.
   def blow_up("a" <> _) do
     spawn(fn -> grow_a([]) end)

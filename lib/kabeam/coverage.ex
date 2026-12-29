@@ -217,7 +217,16 @@ defmodule Kabeam.Coverage do
   end
 
   defp compile(module, backend, forms, id, patterns?) do
-    context = %{module: module, bound: MapSet.new(), patterns?: patterns?}
+    context = %{
+      module: module,
+      bound: MapSet.new(),
+      patterns?: patterns?,
+      # What tells whether something is a guard.
+      records: Enum.filter(forms, &match?({:attribute, _, :record, _}, &1)),
+      functions:
+        for({:function, _, name, arity, _} <- forms, into: MapSet.new(), do: {name, arity})
+    }
+
     {forms, {_, sites, _}} = Enum.flat_map_reduce(forms, {id, [], 0}, &form(&1, &2, context))
 
     case :compile.noenv_forms(forms, compile_opts(backend)) do
@@ -297,26 +306,35 @@ defmodule Kabeam.Coverage do
   # Like a function, but the code that records is in another fun, as it needs the variables
   # around this one.
   defp walk_fun(clauses, acc, context, anno, build) do
-    {walked, {id, sites, number}} = walk(clauses, acc, context)
-    [{:clause, _, patterns, _, _} | _] = clauses
-    args = vars("arg#{number}_", length(patterns))
+    {walked, acc} = walk(clauses, acc, context)
 
     # Variables with the same name outside of the fun are others.
-    case probe(clauses, args, {id, sites, number + 1}, %{context | bound: MapSet.new()}) do
-      {[], acc} ->
+    case recorder(clauses, acc, %{context | bound: MapSet.new()}) do
+      {nil, acc} ->
         {build.(walked), acc}
 
-      {probe, acc} ->
-        generated = Patterns.anno()
-        recorder = {:var, generated, :"_kabeam@f#{number}"}
-        fun = {:fun, generated, {:clauses, [{:clause, generated, args, [], probe}]}}
-        record = {:call, generated, recorder, args}
+      {{setup, args, record}, acc} ->
+        {block([setup, build.(recording(walked, args, record, anno))]), acc}
+    end
+  end
 
-        {{:block, generated,
-          [
-            {:match, generated, recorder, fun},
-            build.(recording(walked, args, record, anno))
-          ]}, acc}
+  # For clauses that get their values in a place where nothing else can be done with them.
+  # Returns an expression that must come before, variables for the values, and a call that
+  # records them. Or nil, if there is nothing to record.
+  defp recorder([], acc, _context), do: {nil, acc}
+
+  defp recorder([{:clause, _, patterns, _, _} | _] = clauses, {id, sites, number}, context) do
+    args = vars("arg#{number}_", length(patterns))
+
+    case probe(clauses, args, {id, sites, number + 1}, context) do
+      {[], acc} ->
+        {nil, acc}
+
+      {probe, acc} ->
+        anno = Patterns.anno()
+        var = {:var, anno, :"_kabeam@f#{number}"}
+        fun = {:fun, anno, {:clauses, [{:clause, anno, args, [], probe}]}}
+        {{{:match, anno, var, fun}, args, {:call, anno, var, args}}, acc}
     end
   end
 
@@ -325,18 +343,78 @@ defmodule Kabeam.Coverage do
     # Fails as it would without this clause.
     list = List.foldr(args, {nil, anno}, &{:cons, anno, &1, &2})
     error = Patterns.call(:erlang, :error, [{:atom, anno, :function_clause}, list], anno)
-    otherwise = {:clause, anno, args, [], [tracing(record), error]}
-
-    clauses =
-      for {:clause, anno, patterns, guards, body} <- clauses do
-        patterns =
-          for {var, pattern} <- Enum.zip(args, patterns), do: {:match, anno, var, pattern}
-
-        {:clause, anno, patterns, guards, [tracing(record) | body]}
-      end
-
-    clauses ++ [otherwise]
+    record_first(clauses, args, record) ++ [{:clause, anno, args, [], [tracing(record), error]}]
   end
+
+  # The same for clauses with one value, which fail with `{reason, value}`.
+  defp recording(clauses, [arg] = args, record, anno, reason) do
+    error = {:tuple, anno, [{:atom, anno, reason}, arg]}
+    error = Patterns.call(:erlang, :error, [error], anno)
+    record_first(clauses, args, record) ++ [{:clause, anno, args, [], [tracing(record), error]}]
+  end
+
+  defp record_first(clauses, args, record) do
+    for {:clause, anno, patterns, guards, body} <- clauses do
+      patterns =
+        for {var, pattern} <- Enum.zip(args, patterns), do: {:match, anno, var, pattern}
+
+      {:clause, anno, patterns, guards, [tracing(record) | body]}
+    end
+  end
+
+  # `walked` are the clauses of `else` or `of`.
+  defp walk_else(clauses, walked, acc, context, anno, reason) do
+    case recorder(clauses, acc, context) do
+      {nil, acc} ->
+        {[], walked, acc}
+
+      {{setup, args, record}, acc} ->
+        {[setup], recording(walked, args, record, anno, reason), acc}
+    end
+  end
+
+  # The patterns are `{class, reason, stacktrace}`, where the last one must be a variable.
+  defp walk_handlers(handlers, walked, acc, context, anno) do
+    clauses =
+      for {:clause, anno, [{:tuple, _, [class, reason, _]}], guards, body} <- handlers,
+          do: {:clause, anno, [class, reason], guards, body}
+
+    case recorder(clauses, acc, context) do
+      {nil, acc} ->
+        {[], walked, acc}
+
+      {{setup, [class, reason] = args, record}, {_, _, number} = acc} ->
+        walked =
+          for {:clause, anno, [{:tuple, tuple, [c, r, stack]}], guards, body} <- walked do
+            pattern = [{:match, anno, class, c}, {:match, anno, reason, r}, stack]
+            {:clause, anno, [{:tuple, tuple, pattern}], guards, [tracing(record) | body]}
+          end
+
+        # Goes on as it would without this clause.
+        stack = {:var, anno, :"_kabeam@stack#{number}"}
+        raise = Patterns.call(:erlang, :raise, [class, reason, stack], anno)
+        pattern = {:tuple, anno, args ++ [stack]}
+        {[setup], walked ++ [{:clause, anno, [pattern], [], [tracing(record), raise]}], acc}
+    end
+  end
+
+  defp walk_receive(clauses, acc, context, build) do
+    {walked, acc} = walk(clauses, acc, context)
+
+    case recorder(clauses, acc, context) do
+      {nil, acc} ->
+        {build.(walked, []), acc}
+
+      {{setup, args, record}, acc} ->
+        # Messages that do not match stay in the mailbox. They are there before, or when the
+        # time is up.
+        {:call, _, recorder, _} = record
+        mailbox = tracing(Patterns.call(Compare, :mailbox, [recorder]))
+        {block([setup, mailbox, build.(record_first(walked, args, record), [mailbox])]), acc}
+    end
+  end
+
+  defp block(expressions), do: {:block, Patterns.anno(), expressions}
 
   # Only when tracing, as passing on the arguments costs time.
   defp tracing(call), do: Patterns.when_tracing([call])
@@ -370,9 +448,60 @@ defmodule Kabeam.Coverage do
 
   defp walk({:try, anno, body, clauses, handlers, after_body}, acc, context) do
     {body, acc} = walk_body(body, acc, context)
-    {[clauses, handlers], acc} = walk([clauses, handlers], acc, context)
+    {[walked, walked_handlers], acc} = walk([clauses, handlers], acc, context)
     {after_body, acc} = walk_body(after_body, acc, context)
-    {{:try, anno, body, clauses, handlers, after_body}, acc}
+    {setup, walked, acc} = walk_else(clauses, walked, acc, context, anno, :try_clause)
+    {setup2, handlers, acc} = walk_handlers(handlers, walked_handlers, acc, context, anno)
+    walked = {:try, anno, body, walked, handlers, after_body}
+    {if(setup ++ setup2 == [], do: walked, else: block(setup ++ setup2 ++ [walked])), acc}
+  end
+
+  defp walk({:receive, anno, clauses}, acc, context),
+    do: walk_receive(clauses, acc, context, fn clauses, _ -> {:receive, anno, clauses} end)
+
+  defp walk({:receive, anno, clauses, timeout, after_body}, acc, context) do
+    {timeout, acc} = walk(timeout, acc, context)
+    {after_body, acc} = walk_body(after_body, acc, context)
+
+    walk_receive(clauses, acc, context, fn clauses, mailbox ->
+      {:receive, anno, clauses, timeout, mailbox ++ after_body}
+    end)
+  end
+
+  defp walk({:maybe, anno, body}, acc, context) do
+    {body, acc} = walk_body(body, acc, context)
+    {{:maybe, anno, body}, acc}
+  end
+
+  # If no clause matches, it fails with the line of the whole `maybe`.
+  defp walk({:maybe, anno, body, {:else, else_anno, clauses}}, acc, context) do
+    {body, acc} = walk_body(body, acc, context)
+    {walked, acc} = walk(clauses, acc, context)
+    {setup, walked, acc} = walk_else(clauses, walked, acc, context, anno, :else_clause)
+    walked = {:maybe, anno, body, {:else, else_anno, walked}}
+    {if(setup == [], do: walked, else: block(setup ++ [walked])), acc}
+  end
+
+  # Both what follows, and that it is left out. In Elixir, these are a `case` already.
+  defp walk({:op, anno, op, left, right}, acc, context) when op in [:andalso, :orelse] do
+    {left, acc} = walk(left, acc, context)
+    {right, {id, sites, number}} = walk(right, acc, context)
+    {module, name, arity} = context.function
+    site = {module, name, arity, :erl_anno.line(anno)}
+    generated = Patterns.anno()
+    last = {:atom, generated, op == :orelse}
+    var = {:var, generated, :"_kabeam@b#{number}"}
+
+    # Anything else than a boolean still fails in the operator.
+    left =
+      {:case, generated, left,
+       [
+         {:clause, generated, [last], [], bump(id + 1) ++ [last]},
+         {:clause, generated, [var], [], [var]}
+       ]}
+
+    right = block(bump(id + 2) ++ [right])
+    {{:op, anno, op, left, right}, {id + 2, [site, site | sites], number + 1}}
   end
 
   defp walk({:case, anno, subject, clauses}, acc, context) do
@@ -405,13 +534,16 @@ defmodule Kabeam.Coverage do
 
   defp walk({:maybe_match, anno, pattern, value}, acc, context) do
     {value, acc} = walk(value, acc, context)
+    clause = {:clause, anno, [pattern], [], []}
+    # It must stay an expression of its own in the `maybe`.
+    {value, acc} = probed(value, [clause], acc, context, & &1)
     {{:maybe_match, anno, pattern, value}, acc}
   end
 
   defp walk({comprehension, anno, body, qualifiers}, acc, context)
        when comprehension in [:lc, :bc, :mc] and is_list(qualifiers) do
     {body, acc} = walk(body, acc, context)
-    {qualifiers, acc} = Enum.map_reduce(qualifiers, acc, &walk_qualifier(&1, &2, context))
+    {qualifiers, acc} = Enum.flat_map_reduce(qualifiers, acc, &walk_qualifier(&1, &2, context))
     {{comprehension, anno, body, qualifiers}, acc}
   end
 
@@ -493,26 +625,50 @@ defmodule Kabeam.Coverage do
   @generators [:generate, :b_generate, :m_generate] ++
                 [:generate_strict, :b_generate_strict, :m_generate_strict]
 
+  # Returns a list, as something may have to come before.
   defp walk_qualifier({:zip, anno, generators}, acc, context) do
-    {generators, acc} = Enum.map_reduce(generators, acc, &walk_qualifier(&1, &2, context))
-    {{:zip, anno, generators}, acc}
+    {generators, acc} = Enum.flat_map_reduce(generators, acc, &walk_qualifier(&1, &2, context))
+    {[{:zip, anno, generators}], acc}
   end
 
+  # Elements that do not match are skipped, so they are recorded before.
   defp walk_qualifier({generator, anno, pattern, value}, acc, context)
        when generator in @generators do
-    {value, acc} = walk(value, acc, context)
-    {{generator, anno, pattern, value}, acc}
+    # A value that is not a list fails with its own line.
+    line = elem(value, 1)
+    {value, {id, sites, number}} = walk(value, acc, context)
+    var = {:var, line, :"_kabeam@g#{number}"}
+
+    case generator_probe(generator, pattern, var, number + 1, context) do
+      {[], number} ->
+        {[{generator, anno, pattern, value}], {id, sites, number}}
+
+      {probe, number} ->
+        value = {:block, line, [{:match, Patterns.anno(), var, value} | probe] ++ [var]}
+        {[{generator, anno, pattern, value}], {id, sites, number}}
+    end
   end
 
   # A filter that is a valid guard fails like a guard, without raising. With our call in
-  # it, it would no longer be one. With a clause in it, it is not one anyway.
-  defp walk_qualifier(filter, acc, context),
-    do: if(clause?(filter), do: walk(filter, acc, context), else: {filter, acc})
+  # it, it would no longer be one. So that comes before it, as a filter that is always true.
+  defp walk_qualifier(filter, acc, context) do
+    overridden? = &MapSet.member?(context.functions, &1)
 
-  defp clause?({:clause, _, _, _, _}), do: true
-  defp clause?(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> clause?()
-  defp clause?([head | tail]), do: clause?(head) or clause?(tail)
-  defp clause?(_), do: false
+    if :erl_lint.is_guard_test(filter, context.records, overridden?) do
+      case probe([{:clause, Patterns.anno(), [], [[filter]], []}], [], acc, context) do
+        {[], acc} -> {[filter], acc}
+        {probe, acc} -> {[block(probe ++ [{:atom, Patterns.anno(), true}]), filter], acc}
+      end
+    else
+      {filter, acc} = walk(filter, acc, context)
+      {[filter], acc}
+    end
+  end
+
+  defp generator_probe(_generator, _pattern, _var, number, %{patterns?: false}), do: {[], number}
+
+  defp generator_probe(generator, pattern, var, number, context),
+    do: Patterns.generator(generator, pattern, var, context.module, number)
 
   # A number for the comparison, as an expression, too.
   defp comparison({id, sites, number}, context),

@@ -2,7 +2,7 @@ defmodule Kabeam.CompareTest do
   # Instrumentation and the records are global to the VM.
   use ExUnit.Case, async: false
 
-  alias Kabeam.{Compare, Coverage, Engine, Toy}
+  alias Kabeam.{Compare, Coverage, Engine, Toy, ToyPlaces}
 
   defmodule Checksum do
     use Kabeam.Target
@@ -21,11 +21,11 @@ defmodule Kabeam.CompareTest do
 
   defmodule InFn do
     use Kabeam.Target
-    def fuzz(data), do: Toy.in_fn(data)
+    def fuzz(data), do: ToyPlaces.in_fn(data)
   end
 
-  defp fuzz(target),
-    do: Engine.run(target, modules: [Toy], seed: 1, runs: 100_000, quiet: true)
+  defp fuzz(target, module \\ Toy),
+    do: Engine.run(target, modules: [module], seed: 1, runs: 100_000, quiet: true)
 
   defp pairs(fun), do: fun |> Compare.trace() |> elem(1)
 
@@ -49,22 +49,22 @@ defmodule Kabeam.CompareTest do
   end
 
   test "a pattern of an anonymous function is solved" do
-    assert %{findings: [%{message: message}]} = fuzz(InFn)
+    assert %{findings: [%{message: message}]} = fuzz(InFn, ToyPlaces)
     assert message =~ "in fn"
   end
 
   describe "instrumented code" do
     test "anonymous functions match the same, and fail the same" do
       values = [nil, 1, 501, 1234, "", "ab", "abc", "xyz", <<1, 2, "x">>, <<1>>, {1, 2}]
-      {:module, _} = reload(Toy)
-      run = fn -> for a <- values, b <- values, do: Toy.fns(a, b) end
+      {:module, _} = reload(ToyPlaces)
+      run = fn -> for a <- values, b <- values, do: ToyPlaces.fns(a, b) end
       expected = run.()
-      Coverage.instrument([Toy])
+      Coverage.instrument([ToyPlaces])
       assert expected == run.()
       assert {^expected, [_ | _]} = Compare.trace(run)
 
       # Also if no clause matches, with values from around the function.
-      pairs = pairs(fn -> Toy.fns("abx", "xyz") end)
+      pairs = pairs(fn -> ToyPlaces.fns("abx", "xyz") end)
       assert {:equal, "abx", "abc"} in pairs
       assert {:equal, "abx", "xyz"} in pairs
     end
@@ -80,6 +80,24 @@ defmodule Kabeam.CompareTest do
       Coverage.instrument([Toy])
       assert expected == run.()
       assert {^expected, [_ | _]} = Compare.trace(run)
+    end
+
+    test "receive, try and comprehensions match the same" do
+      values = [nil, 1, 501, 1234, "", "abc", "abd", "xyz", "xAByCD", {1, 2}]
+      {:module, _} = reload(ToyPlaces)
+      run = fn -> for a <- values, b <- values, do: ToyPlaces.places(a, b) end
+      expected = run.()
+      for _ <- values, _ <- values, do: receive(do: (_ -> :ok), after: (0 -> :ok))
+      Coverage.instrument([ToyPlaces])
+      assert expected == run.()
+      for _ <- values, _ <- values, do: receive(do: (_ -> :ok), after: (0 -> :ok))
+      assert {^expected, [_ | _]} = Compare.trace(run)
+
+      pairs = pairs(fn -> ToyPlaces.places("abd", "xyz") end)
+      assert {:equal, "abd", "xyz"} in pairs
+      assert {:equal, "abd", "abc"} in pairs
+      assert {:equal, 0x4344, 0x4142} in pairs(fn -> ToyPlaces.places("xCD", 1) end)
+      assert {:equal, "abd", "xyz"} in pairs(fn -> ToyPlaces.places(nil, "abd") end)
     end
 
     test "returns the same, with and without recording" do

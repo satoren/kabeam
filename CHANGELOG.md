@@ -7,7 +7,8 @@
 - If an application that `setup/0` started is still busy after an input that hangs, it is started again. Before, every other input hung as well, and the finding was minimized to an input that did not cause it.
 - `unlinked: true` in the options of a target reports crashes of processes that are not linked.
 - Replaying the input of a process leak fails until it is fixed. For an atom leak, it says that this cannot be checked.
-- Comparisons in patterns and guards of anonymous functions are recorded, too.
+- Comparisons in the patterns and guards of anonymous functions, `receive`, `try`, `maybe` and comprehensions are recorded, too.
+- `andalso` and `orelse` in Erlang count as branches.
 - Applications that `setup/0` started are stopped at the end.
 
 ## 0.6.0
