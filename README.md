@@ -2,6 +2,8 @@
 
 A coverage-guided fuzzer for Elixir and Erlang, in the style of cargo fuzz. It has no runtime dependencies. This is an early version.
 
+The name is *kabi* (カビ, Japanese for mold, which is fuzzy) + BEAM, the Erlang virtual machine.
+
 ## Usage
 
 Add it to the `mix.exs` of the project you want to fuzz:
