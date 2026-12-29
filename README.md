@@ -30,7 +30,9 @@ defmodule Fuzz.Parser do
 end
 ```
 
-Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again. If such a server is still busy after an input that hangs, it is started again, too.
+Start servers or applications that the code needs in an optional `setup/0`. If an input crashes a server that `setup/0` started with `start_link`, the input is reported and `setup/0` runs again. If such a server is still busy after an input that hangs, it is started again, too. So are the applications that `setup/0` started, if one of them is still busy.
+
+A crash in a process that the code starts without a link is only logged by default, as some code does that on purpose. To report it, add `unlinked: true` to the options of the target. That includes crashes that the code handles with a monitor, but not those of processes that a server or supervisor from `setup/0` starts.
 
 ### Files
 
@@ -57,6 +59,8 @@ Start servers or applications that the code needs in an optional `setup/0`. If a
 | `mix fuzz.coverage NAME` | Shows the lines of the branches that the seeds and the corpus do not reach |
 
 `mix fuzz.run NAME --jobs 4` fuzzes in four OS processes that share the corpus. The first finding stops all of them. With `--keep-going`, they go on, and only the first process that finds a bug minimizes and reports it.
+
+If the code uses a NIF, add `--isolate`. A crash in a NIF takes down the whole VM, so this fuzzes in a VM of its own, and saves the input that it was running as `vm_crash-...`. Very fast targets get slower. With `--jobs` and `--keep-going`, the other processes go on.
 
 See `mix help fuzz.run` and so on for the options.
 
@@ -179,23 +183,21 @@ def describe(data), do: edits(data)   # a string, or any term to inspect
 4. It records what the code compares, such as with `==`, `<`, `String.starts_with?/2` or `Map.get/2`, and in patterns and guards. Where one side is found in the input, it is replaced by the other. This gets past checksums and other values that are only known at runtime.
 5. It detects exceptions, exits, throws, hangs, heap blowups, and leaks of atoms and processes, and saves the input. Inputs are minimized first, for up to a minute, or 20 seconds for hangs and heap blowups. If that is not enough, it prints the `mix fuzz.tmin` command that continues.
 
+## What is reported
+
+- Exceptions of the same kind at the same place in the instrumented modules are reported once, as one bug. For a hang, the function that loops counts, or all functions of the recursion. So two hangs in the same recursion are reported as one until the first is fixed. The same goes for heap blowups that have a function in common.
+- An atom leak is reported after 10,000 new atoms, and a process leak when 10,000 processes that the target started are left and do not end within 10 seconds. A leak stops the run even with `--keep-going`, because going on would fill a table of the VM and kill it.
+- `--memory` is a limit for each process on its own: that of the input, and those that it starts, but not what `setup/0` and its supervisors start. Large binaries, which live outside the heap, only count for the process of the input, and from OTP 27 on. 0 is no limit.
+
 ## Limitations
 
-- Modules of kernel, stdlib and compiler are not instrumented, because the VM refuses to replace them.
-- One process runs one input at a time. `--jobs N` uses several OS processes.
-- Comparisons in the patterns and guards of `fn`, `receive`, `try` and comprehensions are not recorded. Only their literals are used, from the dictionary.
-- `and`, `or` and conditions inside guards do not count as branches of their own.
-- A crash in a NIF takes down the whole VM and cannot be caught. Modules that load a NIF are not instrumented.
-- A leak of atoms or processes stops the run even with `--keep-going`, because going on would fill a table of the VM and kill it.
-- Crashes with the same kind of exception at the same place in the instrumented modules are reported once, as one bug. For a hang, the function that loops counts, or all functions of the recursion. So two hangs in the same recursion are reported as one until the first is fixed.
-- A heap blowup leaves no stack trace, so only the first one per run is reported, also with `--jobs`.
-- An atom leak is reported after 10,000 new atoms. Smaller, fixed sets of atoms are not reported.
-- A process leak is reported when 10,000 processes that the target started are left and do not end within 10 seconds. Fewer are not reported.
-- `--memory 0` is no limit. Otherwise it counts for each process on its own, also for those that the target starts, but not for what `setup/0` and its supervisors start. For those that the target starts, large binaries do not count. If one that is not linked to the target exceeds it, it is killed without a finding.
-- Before OTP 27, the memory limit does not count large binaries, which live outside the heap.
-- A crash in another process started by the target is only detected if that process is linked.
-- After a hang, only what is linked to `setup/0` is started again. An application that it started may still be busy, and let other inputs hang as well. If the target catches the timeout of a call itself, the hang is only noticed when a later input fails because of it.
-- One input is not enough to reproduce a leak, so replaying it prints `OK`.
+- Modules of kernel, stdlib and compiler, and those that load a NIF, are not instrumented, because the VM cannot replace them safely.
+- Conditions inside guards do not count as branches of their own.
+- An input that takes down the whole VM is only saved with `--isolate`, and is not minimized.
+- A heap blowup in the process of the input leaves no stack trace, so only the first one per run is reported.
+- A process that is not linked can fail while later inputs run. If the process that started it has ended by then, it may not be known which input it comes from, and the current one is reported.
+- After a hang, an application that ran before `setup/0`, as in `mix test`, is not started again. If it is still busy, other inputs hang as well. If the target catches the timeout of a call itself, the hang is only noticed when a later input fails because of it.
+- An atom leak cannot be checked by replaying its input, as that makes the same atoms again.
 
 ## Development
 

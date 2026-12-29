@@ -25,9 +25,14 @@ defmodule Kabeam.Replay do
   at the same time.
 
   Use the limits that you fuzz with, or a hang that was found with a lower one passes.
+
+  Files whose names start with `process_leak-` run several times, and fail if each run leaves
+  a process behind for 10 seconds. An `atom_leak-` cannot be checked with one input, as it
+  makes the same atoms again: this is printed, and the test passes. A `vm_crash-` ends the VM
+  of the tests until the bug is fixed, so its path is printed before it runs.
   """
 
-  alias Kabeam.{CLI, Runner, Setup}
+  alias Kabeam.{CLI, Leak, Runner, Setup}
 
   defmacro __using__(opts) do
     quote bind_quoted: [opts: opts] do
@@ -69,19 +74,52 @@ defmodule Kabeam.Replay do
     files = Enum.flat_map(dirs, &Kabeam.Files.list(Path.join(["fuzz", &1, name])))
 
     Setup.with_setup(target, opts, fn -> :ok end, fn ->
-      for file <- files, message = failure(target, File.read!(file), opts), do: {file, message}
+      for file <- files,
+          note(file, &IO.puts(:stderr, &1)),
+          message = failure(target, file, opts),
+          do: {file, message}
     end)
   end
 
-  defp failure(target, data, opts) do
-    case Setup.run(target, data, opts) do
-      :ok ->
-        nil
+  @doc false
+  # Tells what the result of `failure/3` does not.
+  def note(file, print) do
+    case kind(file) do
+      :atom_leak -> print.("#{file}: one input is not enough to check for an atom leak")
+      :vm_crash -> print.("#{file}: running an input that has ended the VM")
+      _ -> :ok
+    end
 
-      crash ->
-        [Runner.format(crash), Setup.describe(target, data, opts)]
-        |> Enum.reject(&is_nil/1)
-        |> Enum.join("\n")
+    true
+  end
+
+  @doc false
+  # Runs the input in `file`. Returns why it fails, or nil. Needs `Kabeam.Setup.with_setup/4`.
+  def failure(target, file, opts) do
+    data = File.read!(file)
+
+    message =
+      case Setup.run(target, data, [await: kind(file) != :process_leak] ++ opts) do
+        :ok ->
+          if kind(file) == :process_leak and Leak.repeats?(target, data, opts),
+            do: "** process leak: each run leaves a process behind"
+
+        crash ->
+          Runner.format(crash)
+      end
+
+    if message do
+      [message, Setup.describe(target, data, opts)] |> Enum.reject(&is_nil/1) |> Enum.join("\n")
+    end
+  end
+
+  # `Kabeam.Engine` and `mix fuzz.run --isolate` name their files like this.
+  defp kind(file) do
+    case Path.basename(file) do
+      "process_leak-" <> _ -> :process_leak
+      "atom_leak-" <> _ -> :atom_leak
+      "vm_crash-" <> _ -> :vm_crash
+      _ -> nil
     end
   end
 

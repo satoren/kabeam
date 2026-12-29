@@ -29,6 +29,9 @@ defmodule Mix.Tasks.Fuzz.Run do
     * `--seed N` - random seed
     * `--all` - fuzz all targets
     * `--jobs N` - fuzz in N processes that share the corpus (default 1)
+    * `--isolate` - fuzz in a VM of its own, and save the input if it takes down the whole
+      VM, such as by a crash in a NIF, as `vm_crash-...`. It is not minimized. This makes
+      very fast targets slower
     * `--dict FILE` - extra tokens, see `Kabeam.Dictionary` (default: `fuzz/NAME.dict`, if present)
     * `--keep-going` - do not stop at the first finding (a leak of atoms or processes always stops)
 
@@ -48,6 +51,7 @@ defmodule Mix.Tasks.Fuzz.Run do
     dict: :string,
     jobs: :integer,
     keep_going: :boolean,
+    isolate: :boolean,
     all: :boolean
   ]
 
@@ -65,11 +69,13 @@ defmodule Mix.Tasks.Fuzz.Run do
   end
 
   defp fuzz_one(name, opts) do
-    case pop_jobs(opts) do
-      {1, opts} ->
+    {jobs, opts} = pop_jobs(opts)
+
+    cond do
+      jobs == 1 and (!opts[:isolate] or Kabeam.Jobs.worker?()) ->
         fuzz(name, opts)
 
-      {jobs, opts} ->
+      true ->
         # Report mistakes in the target or the dictionary once, not once per process.
         Kabeam.CLI.load(name)
         dictionary(name, opts[:dict])
@@ -115,14 +121,28 @@ defmodule Mix.Tasks.Fuzz.Run do
         {label.(index + 1), ["fuzz.run", name | OptionParser.to_argv(opts)]}
       end
 
-    Kabeam.Jobs.run(workers, opts[:keep_going] || false)
+    on_death = if opts[:isolate], do: &save_deadly(name, &1)
+    Kabeam.Jobs.run(workers, opts[:keep_going] || false, on_death)
+  end
+
+  defp save_deadly(name, data) do
+    path = Kabeam.Files.write(Path.join(["fuzz", "artifacts", name]), "vm_crash-", data)
+
+    "FOUND vm_crash: the VM died while it ran this input " <>
+      "(#{byte_size(data)} bytes): #{inspect(data, limit: 200)}\nsaved: #{path}"
   end
 
   defp fuzz(name, opts) do
     Kabeam.Jobs.watch_parent()
     {target, defaults} = Kabeam.CLI.load(name)
     {file, opts} = Keyword.pop(opts, :dict)
-    extra = [dict: dictionary(name, file), known_dir: Kabeam.Jobs.known_dir()]
+
+    extra = [
+      dict: dictionary(name, file),
+      known_dir: Kabeam.Jobs.known_dir(),
+      journal: Kabeam.Jobs.journal()
+    ]
+
     result = Kabeam.Engine.run(target, opts ++ extra ++ defaults)
     if result.findings != [], do: exit({:shutdown, 1})
   end
@@ -147,17 +167,15 @@ defmodule Mix.Tasks.Fuzz.Run do
   end
 
   defp fails?(target, input, opts) do
-    data = File.read!(input)
+    Kabeam.Replay.note(input, fn text -> Mix.shell().info(text) end)
 
-    case Kabeam.Setup.run(target, data, opts) do
-      :ok ->
+    case Kabeam.Replay.failure(target, input, opts) do
+      nil ->
         Mix.shell().info("OK: #{input}")
         false
 
-      crash ->
-        Mix.shell().error("FAILED: #{input}\n#{Kabeam.Runner.format(crash)}")
-        description = Kabeam.Setup.describe(target, data, opts)
-        if description, do: Mix.shell().error(description)
+      message ->
+        Mix.shell().error("FAILED: #{input}\n#{message}")
         true
     end
   end

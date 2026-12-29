@@ -7,9 +7,13 @@ defmodule Kabeam.Setup do
   # survives, can report the input, and calls `setup/0` again for the next one.
   #
   # The same happens if a server is still busy after a hang. It would let every other
-  # input hang as well, also while the finding is minimized.
+  # input hang as well, also while the finding is minimized. This includes the servers of
+  # the applications that `setup/0` has started.
+  #
+  # Processes that an input leaves behind may fail when other inputs run already. So this
+  # also remembers which input they come from.
 
-  alias Kabeam.{MemoryGuard, Runner}
+  alias Kabeam.{Journal, MemoryGuard, Runner, Watch}
 
   # How long processes have to end by themselves, in milliseconds. As long as a supervisor
   # gives its children.
@@ -20,7 +24,42 @@ defmodule Kabeam.Setup do
   # Where a server waits for messages.
   @behaviours [:gen_server, :gen_statem, :gen_event]
 
-  defstruct [:target, :allow, :after_setup, :guard, :pid, :ref, links: []]
+  # How often to look whether processes have ended, in milliseconds.
+  @interval 5
+  # Remember up to twice this many bytes of inputs that may have left something behind.
+  @left_size 16_000_000
+  # Each one may take as much memory as an input may. So look at the memory of all of them after
+  # this many runs that leave something, and wait if it is more than this many times the limit.
+  @left_runs 8
+  @left_memory 4
+  # What an entry takes in addition to the input, roughly.
+  @entry_size 100
+
+  # `apps` are the applications that `setup/0` has started, the last one first.
+  # `existing` are the processes after that. `left` has the inputs of processes that may have
+  # started others, `older` those before them, and `left_size` is that of `left`.
+  # `limit` is the option `:memory` in bytes, and `memory` what was in use after `setup/0`.
+  # `late` are crashes that came too late for the result of their input.
+  defstruct [
+    :target,
+    :allow,
+    :after_setup,
+    :guard,
+    :watch,
+    :journal,
+    :limit,
+    :pid,
+    :ref,
+    links: [],
+    apps: [],
+    existing: [],
+    count: 0,
+    memory: 0,
+    left: %{},
+    older: %{},
+    left_size: 0,
+    late: []
+  ]
 
   @doc """
   Calls `setup/0`, if the target has it, then `fun`. Inside `fun`, use `run/3`
@@ -28,17 +67,28 @@ defmodule Kabeam.Setup do
 
   The option `:memory` also limits every process that starts in the meantime, as the
   target may start some. Only `setup/0` and what it starts, also later, are left out.
+
+  With the option `:journal`, a path, the current input is always in this file. It is
+  removed at the end, unless the VM dies.
   """
   def with_setup(target, opts, after_setup, fun) do
-    allow = Runner.allowed(target)
+    options = target.__kabeam__()
+    allow = Runner.allowed_by(options)
     state = start(%__MODULE__{target: target, allow: allow, after_setup: after_setup})
-    guard = MemoryGuard.start(Runner.heap_limit(opts).size)
-    put(%{state | guard: guard})
+    words = Runner.heap_limit(opts).size
+    guard = MemoryGuard.start(words)
+    watch = if Keyword.get(options, :unlinked, false), do: Watch.start()
+    journal = Journal.open(opts[:journal])
+    limit = if words > 0, do: words * :erlang.system_info(:wordsize)
+    put(baseline(%{state | guard: guard, watch: watch, journal: journal, limit: limit}))
 
     try do
       fun.()
     after
+      Journal.close(journal)
       MemoryGuard.stop(guard)
+      Watch.stop(watch)
+      strays()
       stop(Process.delete(__MODULE__))
     end
   end
@@ -46,15 +96,58 @@ defmodule Kabeam.Setup do
   @doc """
   Like `Kabeam.Runner.run/3`, and also detects a crash of what `setup/0` started.
   If that is still busy after a hang, it is ended and started again by the next run.
+
+  A failure of a process that `data` has started counts, too, if it is known by then. With
+  the option `:await`, this waits for all of them to end, for up to `:timeout` milliseconds.
+  Otherwise see `late/0`.
   """
   def run(target, data, opts) do
     state = started()
-    result = Runner.run(target, data, [allow: state.allow] ++ opts)
+    Journal.write(state.journal, data)
+    before = if opts[:await], do: Process.list()
+    opts = [allow: state.allow, watch: state.watch] ++ opts
+    {result, pid} = Runner.run_in_process(target, data, opts)
+    state = remember(state, pid, data)
 
-    case settle(state, unfinished?(result)) do
-      {:down, reason} when result == :ok -> Runner.exited(reason, state.allow)
-      _ -> result
+    result =
+      case settle(state, unfinished?(result)) do
+        {:down, reason} when result == :ok -> Runner.exited(reason, state.allow)
+        _ -> result
+      end
+
+    strays =
+      cond do
+        before && result == :ok -> await(before, deadline(opts), pid)
+        too_much_left?(state) -> await(state.existing, deadline(opts), nil)
+        true -> strays()
+      end
+
+    if strays == [], do: result, else: assign(strays, pid, result)
+  end
+
+  @doc "Whether crashes of processes that are not linked are findings."
+  def watching?, do: Process.get(__MODULE__).watch != nil
+
+  @doc "Returns `[{data, crash}]` for failures that `run/3` noticed after it had run `data`."
+  def late do
+    case Process.get(__MODULE__) do
+      %{late: []} ->
+        []
+
+      %{late: late} = state ->
+        put(%{state | late: []})
+        Enum.reverse(late)
     end
+  end
+
+  @doc "Waits for the processes that inputs have left behind, like the option `:await`. Then see `late/0`."
+  def await_left(opts) do
+    state = Process.get(__MODULE__)
+
+    if state.left != %{} or state.older != %{},
+      do: state.existing |> await(deadline(opts), nil) |> assign(nil, :ok)
+
+    :ok
   end
 
   @doc """
@@ -64,9 +157,12 @@ defmodule Kabeam.Setup do
   def describe(target, data, opts) do
     if function_exported?(target, :describe, 1) do
       with :ok <- ready() do
+        Journal.write(Process.get(__MODULE__).journal, data)
         {status, text} = Runner.describe(target, data, opts)
         # It may do the same to a server as the input that it describes.
         settle(Process.get(__MODULE__), status == :failed)
+        # Those of earlier inputs count, but not what this has done.
+        assign(strays(), nil, :ok)
         text
       end
     end
@@ -99,8 +195,100 @@ defmodule Kabeam.Setup do
 
   defp started do
     state = Process.get(__MODULE__)
-    if state.pid, do: state, else: put(restart(state))
+    if state.pid, do: state, else: put(baseline(restart(state)))
   end
+
+  ## Processes that inputs leave behind
+
+  defp baseline(state) do
+    existing = Process.list()
+    memory = :erlang.memory(:processes)
+    %{state | existing: existing, count: length(existing), memory: memory}
+  end
+
+  defp too_much_left?(%{limit: limit, left: left} = state) do
+    limit != nil and left != %{} and rem(map_size(left), @left_runs) == 0 and
+      :erlang.memory(:processes) - state.memory > limit * @left_memory
+  end
+
+  # Asking for the number of processes is fast, unlike to look where they come from.
+  defp remember(%{left: left, older: older} = state, pid, data) do
+    cond do
+      :erlang.system_info(:process_count) > state.count ->
+        size = state.left_size + byte_size(data) + @entry_size
+
+        if size > @left_size,
+          do: put(%{state | left: %{pid => data}, older: left, left_size: 0}),
+          else: put(%{state | left: Map.put(left, pid, data), left_size: size})
+
+      left == %{} and older == %{} ->
+        state
+
+      true ->
+        # Nothing is left, but the last failure may still be on its way.
+        put(%{state | left: %{}, older: left, left_size: 0})
+    end
+  end
+
+  defp deadline(opts), do: now() + Keyword.get(opts, :timeout, 1_000)
+  defp now, do: System.monotonic_time(:millisecond)
+
+  # Waits until all processes but those in `before` have ended, or one that the input in `pid`
+  # has started has failed. Returns all failures in the meantime.
+  defp await(before, deadline, pid) do
+    new = Process.list() -- before
+    if new == [], do: Watch.sync(Process.get(__MODULE__).watch)
+    strays = strays()
+
+    if new == [] or now() >= deadline or Enum.any?(strays, fn {pids, _} -> pid in pids end) do
+      strays
+    else
+      Process.sleep(@interval)
+      strays ++ await(before, deadline, pid)
+    end
+  end
+
+  # From `Kabeam.MemoryGuard` and `Kabeam.Watch`.
+  defp strays do
+    receive do
+      {Kabeam.Stray, pids, crash} -> [{pids, crash} | strays()]
+    after
+      0 -> []
+    end
+  end
+
+  # Returns the result of the input that ran in `pid`, and keeps those of others for `late/0`.
+  defp assign(strays, pid, result) do
+    state = Process.get(__MODULE__)
+
+    {result, late} =
+      Enum.reduce(strays, {result, state.late}, fn {pids, crash}, {result, late} ->
+        crash = with {:exit, reason} <- crash, do: Runner.exited(reason, state.allow)
+
+        cond do
+          crash == :ok -> {result, late}
+          pid in pids -> {worst(result, crash), late}
+          data = origin(state, pids) -> {result, [{data, crash} | late]}
+          # It is not known where it comes from, so this one is the best guess.
+          pid != nil -> {worst(result, crash), late}
+          true -> {result, late}
+        end
+      end)
+
+    if late != state.late, do: put(%{state | late: late})
+    result
+  end
+
+  defp origin(state, pids),
+    do: Enum.find_value(pids, &(Map.get(state.left, &1) || Map.get(state.older, &1)))
+
+  # What else fails because a process was killed is our fault.
+  defp worst({:crash, :killed, :child, _} = result, _crash), do: result
+  defp worst(_result, {:crash, :killed, _, _} = crash), do: crash
+  defp worst(:ok, crash), do: crash
+  defp worst(result, _crash), do: result
+
+  ## Servers
 
   # Must follow everything that may use a server, so that the next one finds it in order:
   # one that has crashed or `busy?` is gone when this returns. It is started again only
@@ -109,13 +297,18 @@ defmodule Kabeam.Setup do
   defp settle(state, busy?) do
     # `setup/0` can be slow, so leave servers alone that have nothing to do with the hang.
     # What is not linked would not be started again.
-    if busy? and is_pid(state.pid) and state.links != [] and
-         Enum.any?(state.links ++ descendants(state.pid), &busy?/1) do
-      finish(state, true)
+    # An application that is not busy goes on, as it can take long to start.
+    busy_app? = busy? and Enum.any?(app_processes(state.apps), &busy?/1)
+
+    if busy_app? or
+         (busy? and is_pid(state.pid) and state.links != [] and
+            Enum.any?(state.links ++ descendants(state.pid), &busy?/1)) do
+      finish(state, true, busy_app?)
       :ok
     else
       with {:down, reason} <- exit_reason(state) do
-        finish(state, timeout?(reason))
+        busy? = timeout?(reason)
+        finish(state, busy?, busy? and Enum.any?(app_processes(state.apps), &busy?/1))
         {:down, reason}
       end
     end
@@ -126,6 +319,7 @@ defmodule Kabeam.Setup do
   defp busy?(pid) do
     case Process.info(pid, [:current_function, :message_queue_len]) do
       [current_function: {:erlang, :hibernate, _}, message_queue_len: 0] -> false
+      [current_function: {:application_master, _, _}, message_queue_len: _] -> false
       [current_function: {module, _, _}, message_queue_len: 0] -> module not in @behaviours
       nil -> false
       _ -> true
@@ -134,7 +328,8 @@ defmodule Kabeam.Setup do
 
   # Afterwards nothing is left of what `setup/0` has started, so it can run again.
   # Servers can clean up, such as remove a lock, unless they are `busy?`.
-  defp finish(%{pid: host, ref: ref, links: links} = state, busy?) do
+  # Applications are only stopped with `apps?`.
+  defp finish(%{pid: host, ref: ref, links: links} = state, busy?, apps?) do
     if ref, do: Process.demonitor(ref, [:flush])
     send(host, {__MODULE__, :stop})
     pids = [host | links] ++ Enum.filter(descendants(host), &below?(&1, host, links))
@@ -149,8 +344,52 @@ defmodule Kabeam.Setup do
     # A process that is not linked does not notice any of this.
     kill_all([host | links])
     kill_descendants(host)
-    put(%{state | pid: nil, ref: nil, links: []})
+    if apps?, do: Enum.each(state.apps, &stop_app/1)
+    apps = if apps?, do: [], else: state.apps
+    put(%{state | pid: nil, ref: nil, links: [], apps: apps})
   end
+
+  defp stop_app(app) do
+    {_, ref} = spawn_monitor(fn -> Application.stop(app) end)
+
+    # Its supervisor may wait forever for a busy server. It is killed after the supervisor
+    # was told to end, so that it is not started again.
+    unless stopped?(ref, @grace) do
+      kill_all(Enum.filter(app_processes([app]), &(busy?(&1) and not supervisor?(&1))))
+
+      unless stopped?(ref, @patience) do
+        kill_all(app_processes([app]))
+        stopped?(ref, @patience)
+        Process.demonitor(ref, [:flush])
+      end
+    end
+  end
+
+  defp stopped?(ref, patience) do
+    receive do
+      {:DOWN, ^ref, _, _, _} -> true
+    after
+      patience -> false
+    end
+  end
+
+  # Every process of an application has its master as the group leader, however it was started.
+  defp app_processes([]), do: []
+
+  defp app_processes(apps) do
+    masters = for app <- apps, pid = master(app), do: pid
+
+    for pid <- Process.list(),
+        {:group_leader, leader} <- [Process.info(pid, :group_leader)],
+        leader in masters,
+        do: pid
+  end
+
+  defp master(app) do
+    with pid when not is_pid(pid) <- :application_controller.get_master(app), do: nil
+  end
+
+  defp started_apps, do: for({app, _, _} <- Application.started_applications(), do: app)
 
   # Whether the one that was started by the host, and has started `pid`, is linked.
   defp below?(pid, host, links) do
@@ -202,19 +441,28 @@ defmodule Kabeam.Setup do
   defp spawn_host(%{target: target} = state) do
     parent = self()
     tag = make_ref()
+    before = started_apps()
     {pid, ref} = spawn_monitor(fn -> host(parent, tag, target) end)
 
     receive do
       {^tag, :ready, links} ->
-        %{state | pid: pid, ref: ref, links: links}
+        %{
+          state
+          | pid: pid,
+            ref: ref,
+            links: links,
+            apps: (started_apps() -- before) ++ state.apps
+        }
 
       {^tag, :failed, kind, reason, stack, links} ->
-        finish(%{state | pid: pid, ref: ref, links: links}, false)
+        apps = (started_apps() -- before) ++ state.apps
+        finish(%{state | pid: pid, ref: ref, links: links, apps: apps}, false, true)
         :erlang.raise(kind, reason, stack)
 
       {:DOWN, ^ref, :process, ^pid, reason} ->
         # What was linked got a signal to end, but is not known any more.
-        finish(%{state | pid: pid, ref: nil, links: descendants(pid)}, true)
+        apps = (started_apps() -- before) ++ state.apps
+        finish(%{state | pid: pid, ref: nil, links: descendants(pid), apps: apps}, true, true)
         raise "setup/0 of #{inspect(target)} failed: #{Exception.format_exit(reason)}"
     end
   end
@@ -266,11 +514,12 @@ defmodule Kabeam.Setup do
   end
 
   defp stop(%{pid: pid} = state) when is_pid(pid) do
-    finish(state, false)
+    finish(state, false, true)
     Process.delete(__MODULE__)
   end
 
-  defp stop(_state), do: :ok
+  # After a crash, before `setup/0` was needed again.
+  defp stop(%{apps: apps}), do: Enum.each(apps, &stop_app/1)
 
   # A process below a supervisor is not linked to the host, and survives the supervisor if
   # it traps exits. Supervisors may start others until they are gone, so look again.

@@ -144,6 +144,22 @@ defmodule Kabeam.Toy do
   defp tag(<<_::8, 0xCAFEBABE::32, _::binary>>), do: raise("pattern")
   defp tag(_), do: :no
 
+  # Memory runs out in a process that nothing is linked to.
+  def blow_up("a" <> _) do
+    spawn(fn -> grow_a([]) end)
+    :ok
+  end
+
+  def blow_up("b" <> _) do
+    spawn(fn -> grow_b([]) end)
+    :ok
+  end
+
+  def blow_up(_), do: :no
+
+  defp grow_a(list), do: grow_a([list | Enum.to_list(1..100)])
+  defp grow_b(list), do: grow_b([list | Enum.to_list(1..100)])
+
   def matches(a, b) do
     c = {a, b}
 

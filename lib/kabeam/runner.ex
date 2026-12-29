@@ -1,7 +1,7 @@
 defmodule Kabeam.Runner do
   @moduledoc "Runs one input in its own process, with a time and a heap limit."
 
-  alias Kabeam.Coverage
+  alias Kabeam.{Coverage, Watch}
 
   @tag :__kabeam_result__
 
@@ -28,11 +28,27 @@ defmodule Kabeam.Runner do
   With the option `:allow`, the result of `allowed/1`, the options of the target are
   not evaluated again. They are arbitrary code, so that may be slow.
   """
-  def run(target, data, opts) do
+  def run(target, data, opts), do: target |> run_in_process(data, opts) |> elem(0)
+
+  @doc "Like `run/3`, but returns `{result, pid}` with the process that the input ran in."
+  def run_in_process(target, data, opts) do
     allow = Keyword.get_lazy(opts, :allow, fn -> allowed(target) end)
     timeout = Keyword.get(opts, :timeout, 1_000)
-    {pid, ref} = start(fn -> execute(target, data, allow) end, opts)
+    watch = opts[:watch]
 
+    {pid, ref} =
+      start(
+        fn ->
+          Watch.trace(watch)
+          execute(target, data, allow)
+        end,
+        opts
+      )
+
+    {await_result(pid, ref, timeout, allow, opts), pid}
+  end
+
+  defp await_result(pid, ref, timeout, allow, opts) do
     receive do
       {:DOWN, ^ref, :process, ^pid, reason} -> result(reason, allow)
     after
@@ -52,7 +68,10 @@ defmodule Kabeam.Runner do
   end
 
   @doc "The exception modules that the target expects."
-  def allowed(target), do: Keyword.get(target.__kabeam__(), :allow, [])
+  def allowed(target), do: allowed_by(target.__kabeam__())
+
+  @doc "The same, given the options of the target."
+  def allowed_by(options), do: Keyword.get(options, :allow, [])
 
   @doc false
   # What the target's `describe/1` says about `data`: `{:ok, text}`, or `{:failed, text}` with
@@ -208,11 +227,22 @@ defmodule Kabeam.Runner do
     {:timeout, own |> Enum.reject(&(&1 == [])) |> hanging(active) || [outermost(stack)]}
   end
 
+  # Memory can run out in any function of a loop, and at any line. The stack is only known for
+  # a process that the target has started.
+  def signature({:crash, :killed, _reason, stack}, modules) do
+    own = for {module, _, _, _} = frame <- stack, module in modules, do: function(frame)
+    {:killed, Enum.uniq(own)}
+  end
+
   def signature({:crash, kind, _reason, stack}, modules), do: {kind, location(stack, modules)}
 
   @doc "Whether two signatures stand for the same bug."
-  def same?({:timeout, a}, {:timeout, b}), do: Enum.any?(a, &(&1 in b))
-  def same?(a, b), do: a == b
+  def same?(a, a), do: true
+
+  def same?({kind, a}, {kind, b}) when kind in [:timeout, :killed],
+    do: Enum.any?(a, &(&1 in b))
+
+  def same?(_, _), do: false
 
   # The functions to blame, given several stacks of the same hang, outermost function
   # first, and the functions that were called while it was going on.
@@ -306,6 +336,11 @@ defmodule Kabeam.Runner do
 
     text = "** timeout: no result within #{ms} ms"
     if frames == [], do: text, else: text <> "\n" <> Exception.format_stacktrace(frames)
+  end
+
+  defp message({:crash, :killed, :child, stack}) do
+    "** killed: heap limit exceeded in a process that the target started\n" <>
+      Exception.format_stacktrace(stack)
   end
 
   defp message({:crash, :killed, _, _}),

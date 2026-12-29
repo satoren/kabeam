@@ -31,6 +31,8 @@ defmodule Kabeam.JobsTest do
       def bugs(_), do: :ok
       def halt("H" <> _), do: System.halt(3)
       def halt(_), do: :ok
+      def zero("H" <> _), do: System.halt(0)
+      def zero(_), do: :ok
       def fine(data), do: byte_size(data)
     end
     """)
@@ -116,6 +118,36 @@ defmodule Kabeam.JobsTest do
   test "a VM that dies is reported", %{dir: dir} do
     assert {out, 1} = mix(dir, ["fuzz.run", "halt", "--jobs", "2", "--seed", "1"])
     assert out =~ "worker died with status 3"
+  end
+
+  test "--isolate saves the input that takes down the VM", %{dir: dir} do
+    # Not for the tests of `--all`.
+    zero = Path.join(dir, "fuzz/zero.exs")
+    on_exit(fn -> File.rm(zero) end)
+
+    File.write!(zero, """
+    defmodule Fuzz.Zero do
+      use Kabeam.Target
+      def fuzz(data), do: Sample.zero(data)
+    end
+    """)
+
+    for {name, args} <- [{"halt", []}, {"zero", []}, {"halt", ["--jobs", "2", "--keep-going"]}] do
+      File.rm_rf!(Path.join(dir, "fuzz/artifacts"))
+      args = ["fuzz.run", name, "--isolate", "--seed", "1", "--max-time", "60"] ++ args
+      assert {out, 1} = mix(dir, args)
+      assert out =~ ~r/^\[\d\] FOUND vm_crash: /m
+      assert [path | _] = Path.wildcard(Path.join(dir, "fuzz/artifacts/#{name}/vm_crash-*"))
+      assert "H" <> _ = File.read!(path)
+    end
+
+    # A finding, and nothing at all.
+    assert {out, 1} = mix(dir, ~w(fuzz.run bug --isolate --jobs 2 --seed 1))
+    assert out =~ "FOUND error"
+    refute out =~ "vm_crash"
+    assert {out, 0} = mix(dir, ~w(fuzz.run fine --isolate --runs 100))
+    assert out =~ "#100 cov:"
+    refute out =~ "vm_crash"
   end
 
   test "--all goes on after a target that fails", %{dir: dir} do

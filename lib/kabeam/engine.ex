@@ -64,7 +64,8 @@ defmodule Kabeam.Engine do
   Options: `:modules` (required), `:seeds`, `:seeds_dir` (only read), `:corpus_dir`, `:artifact_dir`,
   `:dict` (extra tokens), `:runs`, `:max_time` (seconds), `:max_len`, `:timeout` (ms), `:memory` (MB),
   `:keep_going`, `:seed`, `:quiet`, `:name` (of the target, for messages),
-  `:known_dir` (an existing directory, empty at first).
+  `:known_dir` (an existing directory, empty at first), `:journal` (a file with the current
+  input, which is left behind if the VM dies).
 
   Several OS processes may use the same `:corpus_dir`: each one picks up the
   inputs that the others save. With the same `:known_dir`, only one of them reports
@@ -105,6 +106,7 @@ defmodule Kabeam.Engine do
     # Always keep something to mutate, even if no seed hit instrumented code.
     state = if Corpus.size(state.corpus) == 0, do: remember(state, "", 0), else: state
     state = loop(state)
+    state = if state.findings == %{} or opts[:keep_going], do: last_failures(state), else: state
     # Again, as the first time has long scrolled away.
     log_skipped(state)
     log(state, status(state))
@@ -163,7 +165,7 @@ defmodule Kabeam.Engine do
     instrumented(target, opts, fn coverage ->
       opts = [coverage: coverage, processes: Leak.count()] ++ opts
 
-      case Setup.run(target, data, opts) do
+      case Setup.run(target, data, [await: true] ++ opts) do
         :ok ->
           :ok
 
@@ -204,6 +206,20 @@ defmodule Kabeam.Engine do
 
       true ->
         state |> execute(mutated(state), true) |> tick() |> loop()
+    end
+  end
+
+  # What the last inputs have started may still run.
+  defp last_failures(state) do
+    Setup.await_left(state.opts)
+    late_failures(state)
+  end
+
+  # Of processes that earlier inputs have started.
+  defp late_failures(state) do
+    case Setup.late() do
+      [] -> state
+      late -> Enum.reduce(late, state, fn {data, crash}, state -> found(state, data, crash) end)
     end
   end
 
@@ -301,6 +317,8 @@ defmodule Kabeam.Engine do
           # Not written to disk: a crashing seed would end the next session at once.
           if new?, do: remember(state, data, time), else: state
       end
+
+    state = late_failures(state)
 
     if new_atoms > 0 and state.atoms >= @atom_leak_atoms and state.atom_runs >= @atom_leak_runs,
       do: atom_leak(state, data),
