@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Mutating inputs takes about half as long, if they are short. With very fast targets, that is up to 1.4 times as many runs per second.
 - Trying compared values and looking for new files in a large corpus take less time.
 
 ## 0.7.0
