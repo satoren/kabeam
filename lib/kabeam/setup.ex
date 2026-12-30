@@ -34,6 +34,8 @@ defmodule Kabeam.Setup do
   @left_memory 4
   # What an entry takes in addition to the input, roughly.
   @entry_size 100
+  # Processes of the start are gone by then, in milliseconds. Until then, look more closely.
+  @settle 100
 
   # `apps` are the applications that `setup/0` has started, the last one first.
   # `existing` are the processes after that. `left` has the inputs of processes that may have
@@ -54,6 +56,7 @@ defmodule Kabeam.Setup do
     apps: [],
     existing: [],
     count: 0,
+    settled: 0,
     memory: 0,
     left: %{},
     older: %{},
@@ -203,7 +206,8 @@ defmodule Kabeam.Setup do
   defp baseline(state) do
     existing = Process.list()
     memory = :erlang.memory(:processes)
-    %{state | existing: existing, count: length(existing), memory: memory}
+    settled = now() + @settle
+    %{state | existing: existing, count: length(existing), settled: settled, memory: memory}
   end
 
   defp too_much_left?(%{limit: limit, left: left} = state) do
@@ -212,7 +216,9 @@ defmodule Kabeam.Setup do
   end
 
   # Asking for the number of processes is fast, unlike to look where they come from.
-  defp remember(%{left: left, older: older} = state, pid, data) do
+  defp remember(state, pid, data) do
+    %{left: left, older: older} = state = recount(state)
+
     cond do
       :erlang.system_info(:process_count) > state.count ->
         size = state.left_size + byte_size(data) + @entry_size
@@ -227,6 +233,21 @@ defmodule Kabeam.Setup do
       true ->
         # Nothing is left, but the last failure may still be on its way.
         put(%{state | left: %{}, older: left, left_size: 0})
+    end
+  end
+
+  # One of the `existing` may have ended, such as the last of what `setup/0` or the
+  # instrumentation did. One that an input has left would then not be noticed, or be forgotten.
+  defp recount(%{count: count} = state) do
+    running = :erlang.system_info(:process_count)
+
+    if running < count or
+         (running == count and
+            (state.left != %{} or state.older != %{} or now() < state.settled)) do
+      present = Process.list()
+      put(%{state | count: length(present) - length(present -- state.existing)})
+    else
+      state
     end
   end
 

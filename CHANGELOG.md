@@ -17,6 +17,7 @@
 - With slow targets, shortening inputs could take most of the time instead of a quarter. That and measuring the time of an input again are limited now.
 - With `--keep-going` and `--max-time`, minimizing a finding takes at most a tenth of the time. Before, two hangs could take 40 seconds of a minute.
 - A hang is no longer now and then reported at a function that calls the loop, instead of at the loop itself.
+- With `unlinked: true`, a crash is no longer now and then missed, or reported for an input that did not cause it.
 - Findings can be replayed by several processes at the same time. Before, one that ended could take the memory limit from the others, or fail.
 
 ## 0.6.0

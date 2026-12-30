@@ -216,6 +216,12 @@ defmodule Kabeam.EngineTest do
     def fuzz(data), do: Kabeam.ToyLater.fail_later(data)
   end
 
+  defmodule LaterAfterSetup do
+    use Kabeam.Target, unlinked: true, allow: [ArgumentError]
+    def setup, do: spawn(fn -> Process.sleep(3) end)
+    def fuzz(data), do: Kabeam.ToyLater.fail_later(data)
+  end
+
   defmodule WithServer do
     use Kabeam.Target
     def setup, do: Kabeam.ToyServer.start_link()
@@ -514,6 +520,15 @@ defmodule Kabeam.EngineTest do
     assert %{kind: :error, input: "F", message: message} = finding
     assert message =~ "later"
     assert message =~ "fail_later/1"
+  end
+
+  test "a late crash belongs to its input, also if another process ends at the start" do
+    %{level: level} = :logger.get_primary_config()
+    :logger.set_primary_config(:level, :none)
+    on_exit(fn -> :logger.set_primary_config(:level, level) end)
+
+    opts = [modules: [Kabeam.ToyLater], seeds: ["F-long"], runs: 2, keep_going: true]
+    for _ <- 1..30, do: assert(%{findings: [%{input: "F"}]} = fuzz(LaterAfterSetup, opts))
   end
 
   test "correct code has no findings" do
