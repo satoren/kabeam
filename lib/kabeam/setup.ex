@@ -147,7 +147,7 @@ defmodule Kabeam.Setup do
   def await_left(opts) do
     state = Process.get(__MODULE__)
 
-    if state.left != %{} or state.older != %{},
+    if state.watch != nil or state.left != %{} or state.older != %{},
       do: state.existing |> await(deadline(opts), nil) |> assign(nil, :ok)
 
     :ok
@@ -268,7 +268,7 @@ defmodule Kabeam.Setup do
     if new == [], do: Watch.sync(Process.get(__MODULE__).watch)
     strays = strays()
 
-    if new == [] or now() >= deadline or Enum.any?(strays, fn {pids, _} -> pid in pids end) do
+    if new == [] or now() >= deadline or Enum.any?(strays, fn {pids, _, _} -> pid in pids end) do
       strays
     else
       Process.sleep(@interval)
@@ -276,10 +276,11 @@ defmodule Kabeam.Setup do
     end
   end
 
-  # From `Kabeam.MemoryGuard` and `Kabeam.Watch`.
+  # From `Kabeam.MemoryGuard` and `Kabeam.Watch`, which knows the input.
   defp strays do
     receive do
-      {Kabeam.Stray, pids, crash} -> [{pids, crash} | strays()]
+      {Kabeam.Stray, pids, crash} -> [{pids, crash, nil} | strays()]
+      {Kabeam.Stray, pids, crash, data} -> [{pids, crash, data} | strays()]
     after
       0 -> []
     end
@@ -290,13 +291,13 @@ defmodule Kabeam.Setup do
     state = Process.get(__MODULE__)
 
     {result, late} =
-      Enum.reduce(strays, {result, state.late}, fn {pids, crash}, {result, late} ->
+      Enum.reduce(strays, {result, state.late}, fn {pids, crash, data}, {result, late} ->
         crash = with {:exit, reason} <- crash, do: Runner.exited(reason, state.allow)
 
         cond do
           crash == :ok -> {result, late}
           pid in pids -> {worst(result, crash), late}
-          data = origin(state, pids) -> {result, [{data, crash} | late]}
+          data = data || origin(state, pids) -> {result, [{data, crash} | late]}
           # It is not known where it comes from, so this one is the best guess.
           pid != nil -> {worst(result, crash), late}
           true -> {result, late}
