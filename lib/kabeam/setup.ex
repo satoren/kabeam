@@ -217,10 +217,11 @@ defmodule Kabeam.Setup do
 
   # Asking for the number of processes is fast, unlike to look where they come from.
   defp remember(state, pid, data) do
-    %{left: left, older: older} = state = recount(state)
+    {more?, state} = more_processes(state)
+    %{left: left, older: older} = state
 
     cond do
-      :erlang.system_info(:process_count) > state.count ->
+      more? ->
         size = state.left_size + byte_size(data) + @entry_size
 
         if size > @left_size,
@@ -236,18 +237,24 @@ defmodule Kabeam.Setup do
     end
   end
 
-  # One of the `existing` may have ended, such as the last of what `setup/0` or the
-  # instrumentation did. One that an input has left would then not be noticed, or be forgotten.
-  defp recount(%{count: count} = state) do
+  # Whether there are others than the `existing` ones. One of those may have ended, such as the
+  # last of what `setup/0` did. By the number alone, one that an input has left would then not
+  # be noticed, or be forgotten. As this can happen at any time, look only once.
+  defp more_processes(%{count: count} = state) do
     running = :erlang.system_info(:process_count)
+    left? = state.left != %{} or state.older != %{}
 
-    if running < count or
-         (running == count and
-            (state.left != %{} or state.older != %{} or now() < state.settled)) do
-      present = Process.list()
-      put(%{state | count: length(present) - length(present -- state.existing)})
-    else
-      state
+    cond do
+      running > count ->
+        {true, state}
+
+      running < count or left? or now() < state.settled ->
+        present = Process.list()
+        more = present -- state.existing
+        {more != [], put(%{state | count: length(present) - length(more)})}
+
+      true ->
+        {false, state}
     end
   end
 
