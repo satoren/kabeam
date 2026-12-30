@@ -387,9 +387,7 @@ defmodule Kabeam.Engine do
 
   defp trim(state, data, features, at, size, {runs, spent}) do
     limit = {runs - 1, spent}
-    {head, rest} = :erlang.split_binary(data, at)
-    skipped = min(size, byte_size(rest))
-    shorter = head <> binary_part(rest, skipped, byte_size(rest) - skipped)
+    shorter = Mutator.replace(data, at, min(size, byte_size(data) - at), <<>>)
     {state, result, same?} = try_trimmed(state, shorter, &Coverage.reached?(&1, features))
 
     cond do

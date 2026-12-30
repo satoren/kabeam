@@ -7,6 +7,8 @@ defmodule Kabeam.Compare do
   input, `candidates/4` puts the other side in its place.
   """
 
+  alias Kabeam.Mutator
+
   # Everything up to `trace/1` runs inside instrumented code. It may only call modules
   # that cannot be instrumented themselves (Enum can), or it would record itself forever.
 
@@ -272,7 +274,7 @@ defmodule Kabeam.Compare do
 
   # Nothing to replace: it can go anywhere.
   defp replace(data, _index, "", [to]),
-    do: [splice(data, :rand.uniform(byte_size(data) + 1) - 1, 0, to)]
+    do: [Mutator.replace(data, :rand.uniform(byte_size(data) + 1) - 1, 0, to)]
 
   # Most values are not in the input, so look for `from` before encoding anything else.
   defp replace(data, index, from, all_to) do
@@ -282,7 +284,7 @@ defmodule Kabeam.Compare do
         {at, size} <- data |> :binary.matches(from) |> Enum.take_random(@places),
         to <- all_to,
         bytes = encode(encoding, to),
-        do: splice(data, at, size, bytes)
+        do: Mutator.replace(data, at, size, bytes)
   end
 
   # The forms that a value may have in the input. `encode/2` returns nil if it has none.
@@ -307,9 +309,4 @@ defmodule Kabeam.Compare do
   defp encode(:upper, bytes) when is_binary(bytes), do: Base.encode16(bytes)
   defp encode(:lower, bytes) when is_binary(bytes), do: Base.encode16(bytes, case: :lower)
   defp encode(_, _), do: nil
-
-  defp splice(data, at, size, bytes) do
-    {head, rest} = :erlang.split_binary(data, at)
-    <<head::binary, bytes::binary, binary_part(rest, size, byte_size(rest) - size)::binary>>
-  end
 end

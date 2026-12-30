@@ -12,8 +12,8 @@ defmodule Kabeam.Mutator do
   @repeated 512
 
   # Every function that needs random numbers takes the state of the generator last, and returns
-  # the next one. `:rand.uniform/1` would keep it in the process dictionary, which takes about
-  # as long as making the number, and one mutation needs dozens of them.
+  # the next one. `:rand.uniform/1` would look it up and store it in the process dictionary for
+  # every number, and one mutation needs dozens of them.
 
   @doc "Applies 1 to 16 stacked mutations. `other` is a second input for splicing."
   def mutate(data, other, dict, max_len) do
@@ -21,6 +21,15 @@ defmodule Kabeam.Mutator do
     {mutated, rand} = steps(1 <<< (n - 1), data, other, dict, rand)
     store(rand)
     truncate(mutated, max_len)
+  end
+
+  @doc "Puts `bytes` in the place of `size` bytes at `at`."
+  def replace(data, at, size, bytes) do
+    rest = at + size
+    tail = binary_part(data, rest, byte_size(data) - rest)
+    # The size of the first part must be there: `<<head::binary, ...>>` would be compiled for
+    # appending to `head` again and again, and allocate at least 256 bytes every time.
+    <<data::binary-size(at), bytes::binary, tail::binary>>
   end
 
   defp uniform(n, rand), do: :rand.uniform_s(n, rand)
@@ -73,22 +82,19 @@ defmodule Kabeam.Mutator do
   defp flip_bit(data, size, rand) do
     {at, rand} = uniform(size, rand)
     {bit, rand} = uniform(8, rand)
-    {head, <<byte, tail::binary>>} = :erlang.split_binary(data, at - 1)
-    {<<head::binary, bxor(byte, 1 <<< (bit - 1)), tail::binary>>, rand}
+    byte = :binary.at(data, at - 1)
+    {replace(data, at - 1, 1, <<bxor(byte, 1 <<< (bit - 1))>>), rand}
   end
 
   defp insert({bytes, rand}, data) do
     {at, rand} = uniform(byte_size(data) + 1, rand)
-    {head, tail} = :erlang.split_binary(data, at - 1)
-    {<<head::binary, bytes::binary, tail::binary>>, rand}
+    {replace(data, at - 1, 0, bytes), rand}
   end
 
   defp overwrite({bytes, rand}, data) do
     {at, rand} = uniform(byte_size(data), rand)
-    {head, tail} = :erlang.split_binary(data, at - 1)
-    drop = min(byte_size(bytes), byte_size(tail))
-    tail = binary_part(tail, drop, byte_size(tail) - drop)
-    {<<head::binary, bytes::binary, tail::binary>>, rand}
+    size = min(byte_size(bytes), byte_size(data) - at + 1)
+    {replace(data, at - 1, size, bytes), rand}
   end
 
   defp delete(data, size, rand) do
@@ -97,8 +103,7 @@ defmodule Kabeam.Mutator do
     # Mostly short, but a long input must be able to lose a large part as well.
     {n, rand} = uniform(4, rand)
     {len, rand} = uniform(if(n == 1, do: left, else: min(left, 32)), rand)
-    {head, rest} = :erlang.split_binary(data, at - 1)
-    {<<head::binary, binary_part(rest, len, byte_size(rest) - len)::binary>>, rand}
+    {replace(data, at - 1, len, <<>>), rand}
   end
 
   defp change(data, size, rand) do
@@ -121,18 +126,14 @@ defmodule Kabeam.Mutator do
     {delta, rand} = uniform(16, rand)
     delta = if sign == 1, do: delta, else: -delta
     {endian, rand} = uniform(2, rand)
-    {head, rest} = :erlang.split_binary(data, at - 1)
-    # Not matched with `size(bits)`, as Elixir 1.20 wants a pin there and older versions
-    # do not know it.
-    {number, tail} = :erlang.split_binary(rest, bytes)
+    number = binary_part(data, at - 1, bytes)
 
-    if endian == 1 do
-      n = :binary.decode_unsigned(number, :big) + delta
-      {<<head::binary, n::size(bits), tail::binary>>, rand}
-    else
-      n = :binary.decode_unsigned(number, :little) + delta
-      {<<head::binary, n::size(bits)-little, tail::binary>>, rand}
-    end
+    number =
+      if endian == 1,
+        do: <<:binary.decode_unsigned(number, :big) + delta::size(bits)>>,
+        else: <<:binary.decode_unsigned(number, :little) + delta::size(bits)-little>>
+
+    {replace(data, at - 1, bytes, number), rand}
   end
 
   # Changes a number that is written in digits. Longer ones are changed in parts.
@@ -142,10 +143,8 @@ defmodule Kabeam.Mutator do
 
     case digits_at(rest, from - 1) do
       {at, len} ->
-        {head, rest} = :erlang.split_binary(data, at)
-        {digits, tail} = :erlang.split_binary(rest, len)
-        {changed, rand} = digits |> String.to_integer() |> changed(rand)
-        {<<head::binary, Integer.to_string(changed)::binary, tail::binary>>, rand}
+        {number, rand} = data |> binary_part(at, len) |> String.to_integer() |> changed(rand)
+        {replace(data, at, len, Integer.to_string(number)), rand}
 
       nil ->
         random_byte(rand) |> overwrite(data)
@@ -202,7 +201,7 @@ defmodule Kabeam.Mutator do
   defp splice(data, other, rand) do
     {size, rand} = uniform(byte_size(data), rand)
     {tail, rand} = slice(other, rand)
-    {<<binary_part(data, 0, size)::binary, tail::binary>>, rand}
+    {replace(data, size, byte_size(data) - size, tail), rand}
   end
 
   defp slice(<<>>, rand), do: {<<>>, rand}
@@ -223,14 +222,15 @@ defmodule Kabeam.Mutator do
 
   defp random_bytes(rand) do
     {count, rand} = uniform(8, rand)
-    random_bytes(count, <<>>, rand)
+    random_bytes(count, [], rand)
   end
 
-  defp random_bytes(0, acc, rand), do: {acc, rand}
+  # A list, as appending to a binary allocates far more than these few bytes.
+  defp random_bytes(0, acc, rand), do: {acc |> Enum.reverse() |> :erlang.list_to_binary(), rand}
 
   defp random_bytes(count, acc, rand) do
     {byte, rand} = uniform(256, rand)
-    random_bytes(count - 1, <<acc::binary, byte - 1>>, rand)
+    random_bytes(count - 1, [byte - 1 | acc], rand)
   end
 
   defp random_byte(rand) do

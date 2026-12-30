@@ -2,7 +2,7 @@ defmodule Kabeam.Shrink do
   @moduledoc false
   # Leaves out parts of a failing input, as long as it fails in the same way.
 
-  alias Kabeam.{Leak, Runner, Setup}
+  alias Kabeam.{Leak, Mutator, Runner, Setup}
 
   @doc """
   Returns the smallest input found and its crash, whose message can differ from the first one.
@@ -64,9 +64,8 @@ defmodule Kabeam.Shrink do
       {best, reason}
     else
       len = min(chunk, byte_size(data) - at)
-      {head, rest} = :erlang.split_binary(data, at)
 
-      case retry.(head <> binary_part(rest, len, byte_size(rest) - len)) do
+      case retry.(Mutator.replace(data, at, len, <<>>)) do
         nil -> pass(best, at + chunk, chunk, retry, stop)
         smaller -> pass(smaller, at, chunk, retry, stop)
       end
