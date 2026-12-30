@@ -50,9 +50,17 @@ defmodule Kabeam.MemoryGuard do
   def stop(nil), do: :ok
 
   def stop(guard) do
-    :erlang.system_monitor(guard.previous)
+    # Not if another one has started since then, which is still in use.
+    with {pid, _} when pid == guard.pid <- :erlang.system_monitor(), do: restore(guard.previous)
     Process.unlink(guard.pid)
     Process.exit(guard.pid, :kill)
+  end
+
+  defp restore(previous) do
+    :erlang.system_monitor(previous)
+  rescue
+    # That process has ended in the meantime.
+    ArgumentError -> :erlang.system_monitor(:undefined)
   end
 
   defp loop(owner, known) do

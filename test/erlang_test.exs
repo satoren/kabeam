@@ -29,6 +29,21 @@ defmodule Kabeam.ErlangTest do
     {expected, pairs, coverage}
   end
 
+  defp parse(code) do
+    {:ok, tokens, _} = :erl_scan.string(to_charlist(code))
+
+    tokens
+    |> Enum.chunk_while(
+      [],
+      fn
+        {:dot, _} = dot, form -> {:cont, Enum.reverse([dot | form]), []}
+        token, form -> {:cont, [token | form]}
+      end,
+      fn [] -> {:cont, []} end
+    )
+    |> Enum.map(fn form -> with {:ok, form} <- :erl_parse.parse_form(form), do: form end)
+  end
+
   defp outcome(module, value) do
     {:ok, module.f(value)}
   catch
@@ -51,6 +66,60 @@ defmodule Kabeam.ErlangTest do
     after
       0 -> :ok
     end
+  end
+
+  test "a module that does not compile leaves no gap in the branches", %{tmp_dir: dir} do
+    Code.prepend_path(dir)
+    on_exit(fn -> Code.delete_path(dir) end)
+
+    [first, broken, last] =
+      for name <- ~w(first broken last) do
+        module = :"kabeam_#{name}_#{System.unique_integer([:positive])}"
+        forms = parse("-module(#{module}). -export([f/1]). f(1) -> a; f(2) -> b.")
+        bad = parse("-module(#{module}). -export([f/1]). f(1) -> a; f(2) -> nope().")
+        # The code is fine, but not what the debug info says.
+        info = if name == "broken", do: bad, else: forms
+        data = {:debug_info_v1, :erl_abstract_code, {info, []}}
+        {:ok, ^module, binary} = :compile.forms(forms, [])
+        {:ok, ^module, chunks} = :beam_lib.all_chunks(binary)
+        chunks = List.keystore(chunks, ~c"Dbgi", 0, {~c"Dbgi", :erlang.term_to_binary(data)})
+        {:ok, binary} = :beam_lib.build_module(chunks)
+        File.write!(Path.join(dir, "#{module}.beam"), binary)
+        module
+      end
+
+    coverage = Coverage.instrument([first, broken, last])
+    assert [{^broken, {:compile_failed, _}}] = coverage.skipped
+    assert coverage.size == 4
+    first.f(1)
+    last.f(2)
+    Coverage.collect(coverage)
+
+    assert [true, false, false, true] =
+             for({_, reached?} <- Coverage.branches(coverage), do: reached?)
+  end
+
+  test "a generated table with thousands of clauses", %{tmp_dir: dir} do
+    # Every kind of constant, and what looks like one.
+    values = [~s("a"), "[]", "{b, [1.5, $c]}", ~s(<<"d">>), "e", "<<N>>", "{N}", "[N | e]"]
+    value = &Enum.at(values, rem(&1, length(values)))
+    clauses = for n <- 1..3000, do: "f(#{n * 7} = N) -> _ = N, #{value.(n)};\n"
+    constants = for n <- 1..3000, do: "g(#{n * 7}) -> #{String.replace(value.(n), "N", "9")};\n"
+    source = "#{clauses}f(_) -> none.\n#{constants}g(_) -> none."
+
+    module = :"kabeam_table_#{System.unique_integer([:positive])}"
+    forms = parse("-module(#{module}). -export([f/1, g/1]). #{source}")
+    {:ok, ^module, binary} = :compile.forms(forms, [:debug_info])
+    File.write!(Path.join(dir, "#{module}.beam"), binary)
+    Code.prepend_path(dir)
+    on_exit(fn -> Code.delete_path(dir) end)
+
+    calls = for name <- [:f, :g], n <- [7, 14, 21, 28, 35, 42, 49, 56, 21_000, 8], do: {name, n}
+    before = for {name, n} <- calls, do: apply(module, name, [n])
+    coverage = Coverage.instrument([module])
+    assert before == for({name, n} <- calls, do: apply(module, name, [n]))
+    Coverage.collect(coverage)
+    assert Enum.count(Coverage.branches(coverage), &elem(&1, 1)) == length(calls)
   end
 
   test "receive", %{tmp_dir: dir} do
