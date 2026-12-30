@@ -80,6 +80,20 @@ defmodule Kabeam.MemoryGuardTest do
     Kabeam.MemoryGuard.stop(guard)
   end
 
+  # Such as two tests that replay findings at the same time.
+  test "guards may overlap" do
+    first = Kabeam.MemoryGuard.start(20_000)
+    second = Kabeam.MemoryGuard.start(30_000)
+    Kabeam.MemoryGuard.stop(first)
+    pid = second.pid
+    assert {^pid, _} = :erlang.system_monitor()
+
+    ref = Process.monitor(first.pid)
+    assert_receive {:DOWN, ^ref, _, _, _}
+    Kabeam.MemoryGuard.stop(second)
+    assert :erlang.system_monitor() == :undefined
+  end
+
   test "0 is no limit" do
     assert [:ok] = run(InTask, ["a"], memory: 0, timeout: 5_000)
   end

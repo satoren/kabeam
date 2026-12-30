@@ -15,6 +15,8 @@ defmodule Kabeam.Engine do
   # Every attempt that still hangs takes the whole timeout, so do not insist.
   @shrink_time 60_000
   @slow_shrink_time 20_000
+  # With `:keep_going`, it also takes at most 1 out of this many parts of `:max_time`.
+  @shrink_share 10
 
   # In microseconds. A run counts as at least this.
   @fast Corpus.fast()
@@ -31,6 +33,11 @@ defmodule Kabeam.Engine do
   @trim_size 16
   @trim_runs 64
   @trim_share 4
+  # One input may exceed that by this many microseconds, or a slow one would take much more.
+  @trim_time 100_000
+
+  # Measuring the time of an input again takes at most 1 out of this many parts of the time.
+  @measure_share 16
 
   defstruct [
     :target,
@@ -46,17 +53,21 @@ defmodule Kabeam.Engine do
     spent: 0,
     solving: 0,
     trimming: 0,
+    measuring: 0,
     execs: 0,
     edges: 0,
     atoms: 0,
     atom_runs: 0,
-    findings: %{}
+    findings: %{},
+    unconfirmed: []
   ]
 
   # `corpus` is a `Kabeam.Corpus`.
   # `fresh` has the inputs found by this process whose comparisons were not looked at yet.
   # `spent` is the time of all runs in microseconds, and `solving` the part of it that went
-  # into trying compared values, `trimming` that into shortening inputs.
+  # into trying compared values, `trimming` that into shortening inputs, and `measuring` that
+  # into running them once more.
+  # `unconfirmed` has the signatures of timeouts that did not happen again with the same input.
 
   @doc """
   Fuzzes `target` until a limit or the first finding is reached.
@@ -354,7 +365,10 @@ defmodule Kabeam.Engine do
       {state, _result, features} = try_trimmed(state, data, &Coverage.features/1)
 
       {state, data} =
-        trim(state, data, new ++ features, 0, div(byte_size(data), 2), @trim_runs)
+        trim(state, data, new ++ features, 0, div(byte_size(data), 2), {
+          @trim_runs,
+          state.spent + @trim_time
+        })
 
       {%{state | trimming: state.trimming + state.spent - before}, data}
     else
@@ -362,14 +376,17 @@ defmodule Kabeam.Engine do
     end
   end
 
-  # Leaves out `size` bytes at `at`, and then the same further on or half of it.
-  defp trim(state, data, _features, _at, size, runs) when size == 0 or runs == 0,
-    do: {state, data}
+  # Leaves out `size` bytes at `at`, and then the same further on or half of it. `limit` has
+  # the number of runs, and what `spent` may be.
+  defp trim(state, data, _features, _at, size, {runs, spent})
+       when size == 0 or runs == 0 or state.spent >= spent,
+       do: {state, data}
 
-  defp trim(state, data, features, at, size, runs) when at >= byte_size(data),
-    do: trim(state, data, features, 0, div(size, 2), runs)
+  defp trim(state, data, features, at, size, limit) when at >= byte_size(data),
+    do: trim(state, data, features, 0, div(size, 2), limit)
 
-  defp trim(state, data, features, at, size, runs) do
+  defp trim(state, data, features, at, size, {runs, spent}) do
+    limit = {runs - 1, spent}
     {head, rest} = :erlang.split_binary(data, at)
     skipped = min(size, byte_size(rest))
     shorter = head <> binary_part(rest, skipped, byte_size(rest) - skipped)
@@ -379,8 +396,8 @@ defmodule Kabeam.Engine do
       stop?(state) -> {state, data}
       # The next one may take as long.
       match?({:crash, kind, _, _} when kind in [:timeout, :killed], result) -> {state, data}
-      result == :ok and same? -> trim(state, shorter, features, at, size, runs - 1)
-      true -> trim(state, data, features, at + size, size, runs - 1)
+      result == :ok and same? -> trim(state, shorter, features, at, size, limit)
+      true -> trim(state, data, features, at + size, size, limit)
     end
   end
 
@@ -407,12 +424,16 @@ defmodule Kabeam.Engine do
   end
 
   # The first run may have loaded modules or waited for the CPU. That must not
-  # count against the input for the rest of the session.
-  defp measure(state, _data, time) when time <= @fast, do: {state, time}
+  # count against the input for the rest of the session. It mostly happens at the beginning,
+  # so a slow target does not need this for every input.
+  defp measure(state, _data, time)
+       when time <= @fast or state.measuring * @measure_share > state.spent,
+       do: {state, time}
 
   defp measure(state, data, time) do
     {again, result} = :timer.tc(fn -> Setup.run(state.target, data, state.opts) end)
     Coverage.clear(state.coverage)
+    state = %{state | spent: state.spent + again, measuring: state.measuring + again}
     state = if result == :ok, do: state, else: found(state, data, result)
     {state, min(time, again)}
   end
@@ -422,9 +443,40 @@ defmodule Kabeam.Engine do
 
   ## Findings
 
-  defp found(state, data, crash) do
+  # The machine may only have been busy, or the output of the target blocked. So a timeout must
+  # happen twice, either with the same input or in the same place.
+  defp found(state, data, {:crash, :timeout, _, _} = crash) do
     signature = Runner.signature(crash, state.opts[:modules])
 
+    twice? =
+      Known.member?(state.known, signature) or
+        Enum.any?(state.unconfirmed, &Runner.same?(&1, signature))
+
+    # Without `setup/0`, it cannot run again.
+    if twice? or Setup.ready() != :ok do
+      found(state, data, crash, signature)
+    else
+      again = Setup.run(state.target, data, state.opts)
+      Coverage.clear(state.coverage)
+
+      case again do
+        :ok ->
+          log(state, "ignored a timeout that did not happen again: #{inspect(data, limit: 200)}")
+          %{state | unconfirmed: [signature | state.unconfirmed]}
+
+        {:crash, :timeout, _, _} ->
+          found(state, data, crash, signature)
+
+        other ->
+          found(state, data, other)
+      end
+    end
+  end
+
+  defp found(state, data, crash),
+    do: found(state, data, crash, Runner.signature(crash, state.opts[:modules]))
+
+  defp found(state, data, crash, signature) do
     {new?, known} = Known.add(state.known, signature)
     state = %{state | known: known}
 
@@ -516,7 +568,7 @@ defmodule Kabeam.Engine do
     if original, do: log(state, "\n#{kind} saved: #{original}, minimizing...")
 
     time = if kind in [:timeout, :killed], do: @slow_shrink_time, else: @shrink_time
-    deadline = System.monotonic_time(:millisecond) + time
+    deadline = System.monotonic_time(:millisecond) + min(time, shrink_limit(state.opts))
     # Any integer < :infinity.
     deadline = min(deadline, session_end(state))
 
@@ -529,6 +581,13 @@ defmodule Kabeam.Engine do
     end
 
     {smaller, crash, stopped}
+  end
+
+  # Other bugs may be left to find. Any integer < :infinity.
+  defp shrink_limit(opts) do
+    if opts[:keep_going] && opts[:max_time],
+      do: div(opts[:max_time] * 1_000, @shrink_share),
+      else: :infinity
   end
 
   ## Files and output

@@ -34,15 +34,16 @@ defmodule Kabeam.Coverage do
 
   @doc "Instruments and loads `modules`."
   def instrument(modules) do
-    {compiled, skipped, dict, sites} =
-      Enum.reduce(modules, {[], [], [], []}, fn module, {done, skipped, dict, sites} ->
-        case instrument_module(module, length(sites)) do
-          {:ok, path, binary, tokens, new_sites} ->
-            {[{module, path, binary} | done], skipped, tokens ++ dict, new_sites ++ sites}
+    results = modules |> parallel(&prepare/1) |> compile_all()
 
-          {:skip, reason} ->
-            {done, [{module, reason} | skipped], dict, sites}
-        end
+    {compiled, skipped, dict, sites} =
+      Enum.reduce(Enum.zip(modules, results), {[], [], [], []}, fn
+        {module, {:ok, code, binary}}, {done, skipped, dict, sites} ->
+          {[{module, code.path, binary} | done], skipped, code.tokens ++ dict,
+           code.sites ++ sites}
+
+        {module, {:skip, reason}}, {done, skipped, dict, sites} ->
+          {done, [{module, reason} | skipped], dict, sites}
       end)
 
     size = length(sites)
@@ -148,11 +149,32 @@ defmodule Kabeam.Coverage do
     end
   end
 
-  # Called by the instrumented code for the first hit of a branch in a run. It may only
-  # call modules that cannot be instrumented themselves.
+  # Called by the instrumented code for every branch. These may only call modules that cannot
+  # be instrumented themselves.
+  #
+  # The stack of a process can only be seen where the scheduler interrupts it, which is every
+  # 4000 reductions. In a loop whose length divides that, it would always be the same place,
+  # and `Kabeam.Runner` could not see the other functions. So loops are not quite regular.
   @doc false
-  def reached(id) do
+  def hit(slot, id) do
     counters = :persistent_term.get(@key)
+
+    case :atomics.add_get(counters, slot, 1) do
+      1 -> reached(counters, id)
+      hits when (hits &&& 1023) == 0 -> :erlang.bump_reductions(1 + (hits >>> 10 &&& 7))
+      _ -> :ok
+    end
+  end
+
+  # The same in front of a constant.
+  @doc false
+  def hit(slot, id, value) do
+    hit(slot, id)
+    value
+  end
+
+  # The first hit in a run.
+  defp reached(counters, id) do
     :atomics.put(counters, 2 * :atomics.add_get(counters, @reached, 1) + 1, id)
   catch
     # More than there are, as another process is collecting them right now.
@@ -170,6 +192,18 @@ defmodule Kabeam.Coverage do
     id = listed(counters, index)
     if id != 0, do: :atomics.put(counters, slot(id), 0)
     clear(counters, index - 1)
+  end
+
+  @doc """
+  The same for every branch, which takes longer.
+
+  A process that is killed or interrupted between counting a branch and listing it leaves
+  one behind that `clear/1` does not know of.
+  """
+  def clear_all(%__MODULE__{counters: counters, size: size} = coverage) do
+    clear(coverage)
+    for id <- 1..size//1, do: :atomics.put(counters, slot(id), 0)
+    :ok
   end
 
   @doc "The functions, as `{module, function, arity}`, that have run since the counters were cleared."
@@ -200,23 +234,71 @@ defmodule Kabeam.Coverage do
 
   ## Instrumentation
 
-  defp instrument_module(module, id) do
+  # Compiling takes nearly all of the time.
+  defp parallel(items, fun) do
+    items
+    |> Task.async_stream(fun, timeout: :infinity)
+    |> Enum.map(fn {:ok, result} -> result end)
+  end
+
+  # `sites` are the branches, the last one first.
+  defp prepare(module) do
     with {:ok, path} <- beam_path(module),
          :ok <- check_sticky(module),
          {:ok, backend, forms} <- abstract_code(module, path),
-         :ok <- check_on_load(forms),
-         {:ok, binary, sites} <- compile(module, backend, forms, id),
-         do: {:ok, path, binary, tokens(forms), sites}
+         :ok <- check_on_load(forms) do
+      {_, sites} = transform(module, forms, 0, false)
+      code = %{module: module, path: path, backend: backend, forms: forms}
+      {:ok, Map.merge(code, %{tokens: tokens(forms), sites: sites})}
+    end
+  end
+
+  # The ids of a module start after those of the modules before it. So if one does not compile,
+  # which is rare, the others need new ids.
+  defp compile_all(prepared) do
+    {numbered, _} =
+      Enum.map_reduce(prepared, 0, fn
+        {:ok, code}, id -> {{:ok, code, id}, id + length(code.sites)}
+        skip, id -> {skip, id}
+      end)
+
+    results =
+      parallel(numbered, fn
+        {:ok, code, id} -> compile(code, id)
+        skip -> skip
+      end)
+
+    pairs = Enum.zip(prepared, results)
+
+    if Enum.any?(pairs, &match?({{:ok, _}, {:skip, _}}, &1)) do
+      compile_all(
+        for {code, result} <- pairs, do: if(match?({:skip, _}, result), do: result, else: code)
+      )
+    else
+      for {code, result} <- pairs do
+        with {:ok, binary} <- result, {:ok, code} <- code, do: {:ok, code, binary}
+      end
+    end
   end
 
   # Recording patterns adds more code than anything else. If that does not compile, the
-  # module can still be fuzzed without it.
-  defp compile(module, backend, forms, id) do
-    with {:skip, _} <- compile(module, backend, forms, id, true),
-         do: compile(module, backend, forms, id, false)
+  # module can still be fuzzed without it. The branches are the same.
+  defp compile(code, id) do
+    with {:skip, _} <- compile(code, id, true), do: compile(code, id, false)
   end
 
-  defp compile(module, backend, forms, id, patterns?) do
+  defp compile(%{module: module} = code, id, patterns?) do
+    {forms, _} = transform(module, code.forms, id, patterns?)
+
+    case :compile.noenv_forms(forms, compile_opts(code.backend)) do
+      {:ok, ^module, binary} -> {:ok, binary}
+      {:ok, ^module, binary, _warnings} -> {:ok, binary}
+      error -> {:skip, {:compile_failed, error}}
+    end
+  end
+
+  # Returns the new forms and the branches, whose ids follow `id`.
+  defp transform(module, forms, id, patterns?) do
     context = %{
       module: module,
       bound: MapSet.new(),
@@ -228,12 +310,7 @@ defmodule Kabeam.Coverage do
     }
 
     {forms, {_, sites, _}} = Enum.flat_map_reduce(forms, {id, [], 0}, &form(&1, &2, context))
-
-    case :compile.noenv_forms(forms, compile_opts(backend)) do
-      {:ok, ^module, binary} -> {:ok, binary, sites}
-      {:ok, ^module, binary, _warnings} -> {:ok, binary, sites}
-      error -> {:skip, {:compile_failed, error}}
-    end
+    {forms, sites}
   end
 
   defp beam_path(module) do
@@ -438,7 +515,7 @@ defmodule Kabeam.Coverage do
     site = {module, name, arity, :erl_anno.line(anno)}
     context = bind(context, Patterns.names(patterns))
     {body, acc} = walk_body(body, {id, [site | sites], comparisons}, context)
-    {{:clause, anno, patterns, guards, bump(id) ++ body}, acc}
+    {{:clause, anno, patterns, guards, counted(id, body)}, acc}
   end
 
   defp walk({:block, anno, body}, acc, context) do
@@ -496,11 +573,11 @@ defmodule Kabeam.Coverage do
     left =
       {:case, generated, left,
        [
-         {:clause, generated, [last], [], bump(id + 1) ++ [last]},
+         {:clause, generated, [last], [], counted(id + 1, [last])},
          {:clause, generated, [var], [], [var]}
        ]}
 
-    right = block(bump(id + 2) ++ [right])
+    right = block(counted(id + 2, [right]))
     {{:op, anno, op, left, right}, {id + 2, [site, site | sites], number + 1}}
   end
 
@@ -688,19 +765,29 @@ defmodule Kabeam.Coverage do
     {{:block, anno, matches ++ [log, {:call, anno, callee, vars}]}, acc}
   end
 
-  # if :atomics.add_get(:persistent_term.get(@key), slot, 1) == 1, do: reached(id)
-  defp bump(id) do
-    anno = Patterns.anno()
-    ref = Patterns.call(:persistent_term, :get, [{:atom, anno, @key}], anno)
-    hits = Patterns.call(:atomics, :add_get, [ref, integer(slot(id)), integer(1)], anno)
+  # The code of a clause after its branch is counted. One call is all there is, since some
+  # passes of the compiler take more than twice as long for twice the code.
+  defp counted(id, body) do
+    args = [integer(slot(id)), integer(id)]
 
-    clauses = [
-      {:clause, anno, [integer(1)], [], [Patterns.call(__MODULE__, :reached, [integer(id)])]},
-      {:clause, anno, [{:var, anno, :_}], [], [{:atom, anno, :ok}]}
-    ]
-
-    [{:case, anno, hits, clauses}]
+    # A last call needs no stack frame. Without this, functions with thousands of clauses,
+    # which are usually generated tables, take far longer to compile.
+    case body do
+      [value] -> if constant?(value), do: [hit(args ++ [value])], else: [hit(args), value]
+      _ -> [hit(args) | body]
+    end
   end
+
+  defp hit(args), do: Patterns.call(__MODULE__, :hit, args)
+
+  defp constant?({type, _, _}) when type in [:atom, :integer, :char, :float, :string], do: true
+  defp constant?({nil, _}), do: true
+  defp constant?({:cons, _, head, tail}), do: constant?(head) and constant?(tail)
+  defp constant?({:tuple, _, elements}), do: Enum.all?(elements, &constant?/1)
+
+  # A literal like <<"text">>.
+  defp constant?({:bin, _, [{:bin_element, _, {:string, _, _}, :default, _}]}), do: true
+  defp constant?(_), do: false
 
   defp integer(n), do: {:integer, Patterns.anno(), n}
 

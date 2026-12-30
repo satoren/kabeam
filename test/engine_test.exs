@@ -186,6 +186,26 @@ defmodule Kabeam.EngineTest do
     def fuzz(_), do: Process.sleep(:infinity)
   end
 
+  # Hangs the first times, whatever the input is.
+  defmodule Busy do
+    use Kabeam.Target
+
+    def fuzz("x" <> _) do
+      if :counters.get(:persistent_term.get(__MODULE__), 1) > 0 do
+        :counters.sub(:persistent_term.get(__MODULE__), 1, 1)
+        Process.sleep(:infinity)
+      end
+    end
+
+    def fuzz(_), do: :ok
+
+    def hangs(count) do
+      counter = :counters.new(1, [])
+      :counters.put(counter, 1, count)
+      :persistent_term.put(__MODULE__, counter)
+    end
+  end
+
   defmodule BlowUp do
     use Kabeam.Target
     def fuzz(data), do: Toy.blow_up(data)
@@ -193,6 +213,12 @@ defmodule Kabeam.EngineTest do
 
   defmodule Later do
     use Kabeam.Target, unlinked: true, allow: [ArgumentError]
+    def fuzz(data), do: Kabeam.ToyLater.fail_later(data)
+  end
+
+  defmodule LaterAfterSetup do
+    use Kabeam.Target, unlinked: true, allow: [ArgumentError]
+    def setup, do: for(_ <- 1..40, do: spawn(fn -> Process.sleep(:rand.uniform(4)) end))
     def fuzz(data), do: Kabeam.ToyLater.fail_later(data)
   end
 
@@ -496,6 +522,15 @@ defmodule Kabeam.EngineTest do
     assert message =~ "fail_later/1"
   end
 
+  test "a late crash belongs to its input, also if others end at the start" do
+    %{level: level} = :logger.get_primary_config()
+    :logger.set_primary_config(:level, :none)
+    on_exit(fn -> :logger.set_primary_config(:level, level) end)
+
+    opts = [modules: [Kabeam.ToyLater], seeds: ["F-long"], runs: 2, keep_going: true]
+    for _ <- 1..50, do: assert(%{findings: [%{input: "F"}]} = fuzz(LaterAfterSetup, opts))
+  end
+
   test "correct code has no findings" do
     assert %{findings: [], execs: 5_000} = fuzz(Safe, runs: 5_000)
   end
@@ -567,6 +602,21 @@ defmodule Kabeam.EngineTest do
     assert ["A", "B", "C", "D"] = findings |> Enum.map(& &1.input) |> Enum.sort()
   end
 
+  test "a timeout must happen twice" do
+    opts = [seeds: ["x"], timeout: 50, runs: 100, quiet: false]
+    Busy.hangs(1)
+
+    output =
+      ExUnit.CaptureIO.capture_io(fn -> assert %{findings: [], execs: 100} = fuzz(Busy, opts) end)
+
+    assert output =~ ~s(ignored a timeout that did not happen again: "x")
+    Busy.hangs(2)
+
+    ExUnit.CaptureIO.capture_io(fn ->
+      assert %{findings: [%{kind: :timeout}]} = fuzz(Busy, opts)
+    end)
+  end
+
   test "a hang in a recursion is one bug, wherever it is noticed" do
     seeds = for n <- 14..24, do: String.duplicate("(", n)
     opts = [keep_going: true, timeout: 20, seeds: seeds, runs: 12, max_time: 20]
@@ -589,6 +639,19 @@ defmodule Kabeam.EngineTest do
       assert {:timeout, [{Toy, ^loop, 1}]} = Kabeam.Runner.signature(crash, [Toy])
       Kabeam.Coverage.clear(coverage)
     end
+  end
+
+  test "a branch that was counted but not listed does not hide the loop of a hang" do
+    coverage = Kabeam.Coverage.instrument([Toy])
+    Toy.loops("x")
+    Kabeam.Coverage.clear(coverage)
+
+    # As if a process had been killed in between, in each of the functions.
+    for {_, id} <- Enum.with_index(Kabeam.Coverage.branches(coverage), 1),
+        do: :atomics.put(coverage.counters, 2 * id, 1)
+
+    crash = Kabeam.Runner.run(Loops, "CCB", timeout: 20, coverage: coverage)
+    assert {:timeout, [{Toy, :loop_b, 1}]} = Kabeam.Runner.signature(crash, [Toy])
   end
 
   test "functions that tail call each other are told apart from others below the same caller" do
@@ -700,6 +763,14 @@ defmodule Kabeam.EngineTest do
   test "minimizing respects max_time" do
     input = String.duplicate("a", 300)
     options = [seeds: [input], max_time: 1, runs: nil, timeout: 100]
+    {time, result} = :timer.tc(fn -> fuzz(SlowShrink, options) end)
+    assert [%{kind: :error, input: ^input}] = result.findings
+    assert time < 4_000_000
+  end
+
+  test "keep_going: minimizing leaves most of max_time for other bugs" do
+    input = String.duplicate("a", 300)
+    options = [seeds: [input], keep_going: true, max_time: 10, runs: 2, timeout: 100]
     {time, result} = :timer.tc(fn -> fuzz(SlowShrink, options) end)
     assert [%{kind: :error, input: ^input}] = result.findings
     assert time < 4_000_000

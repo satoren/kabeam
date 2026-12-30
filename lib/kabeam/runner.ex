@@ -16,6 +16,8 @@ defmodule Kabeam.Runner do
 
   # The VM records 8 frames by default and at most 64.
   @frames 64
+  # Most runs then end before the first garbage collection, in words. More is not any faster.
+  @min_heap 10_000
   @shown_frames 8
 
   @doc """
@@ -110,6 +112,7 @@ defmodule Kabeam.Runner do
   defp start(fun, opts) do
     :erlang.spawn_opt(fn -> exit({@tag, fun.()}) end, [
       :monitor,
+      min_heap_size: @min_heap,
       max_heap_size: heap_limit(opts)
     ])
   end
@@ -133,7 +136,7 @@ defmodule Kabeam.Runner do
       await_activity(pid, coverage, @patience)
       # What ran before this belongs to the way into the loop.
       early = sample(pid, @warm_up)
-      if coverage && early != [], do: Coverage.clear(coverage)
+      if coverage && early != [], do: Coverage.clear_all(coverage)
       stacks = sample(pid, @samples)
       await_activity(pid, coverage, @patience)
 

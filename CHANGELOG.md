@@ -10,6 +10,15 @@
 - Comparisons in the patterns and guards of anonymous functions, `receive`, `try`, `maybe` and comprehensions are recorded, too.
 - `andalso` and `orelse` in Erlang count as branches.
 - Applications that `setup/0` started are stopped at the end.
+- Modules are instrumented in parallel, so fuzzing many of them starts sooner.
+- Counting branches adds less code, so modules are instrumented faster, above all those with thousands of clauses, such as generated tables.
+- The target starts with a larger heap. With fast targets, that is up to 1.4 times as many runs per second.
+- A timeout is only reported if it happens again, with the same input or in the same place. Before, a machine that was busy for a moment could end the session.
+- With slow targets, shortening inputs could take most of the time instead of a quarter. That and measuring the time of an input again are limited now.
+- With `--keep-going` and `--max-time`, minimizing a finding takes at most a tenth of the time. Before, two hangs could take 40 seconds of a minute.
+- A hang is no longer now and then reported at a function that calls the loop, instead of at the loop itself.
+- With `unlinked: true`, a crash is no longer now and then missed, or reported for an input that did not cause it.
+- Findings can be replayed by several processes at the same time. Before, one that ended could take the memory limit from the others, or fail.
 
 ## 0.6.0
 

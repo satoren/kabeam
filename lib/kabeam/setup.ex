@@ -34,6 +34,8 @@ defmodule Kabeam.Setup do
   @left_memory 4
   # What an entry takes in addition to the input, roughly.
   @entry_size 100
+  # Processes of the start are gone by then, in milliseconds. Until then, look more closely.
+  @settle 100
 
   # `apps` are the applications that `setup/0` has started, the last one first.
   # `existing` are the processes after that. `left` has the inputs of processes that may have
@@ -54,6 +56,7 @@ defmodule Kabeam.Setup do
     apps: [],
     existing: [],
     count: 0,
+    settled: 0,
     memory: 0,
     left: %{},
     older: %{},
@@ -203,7 +206,8 @@ defmodule Kabeam.Setup do
   defp baseline(state) do
     existing = Process.list()
     memory = :erlang.memory(:processes)
-    %{state | existing: existing, count: length(existing), memory: memory}
+    settled = now() + @settle
+    %{state | existing: existing, count: length(existing), settled: settled, memory: memory}
   end
 
   defp too_much_left?(%{limit: limit, left: left} = state) do
@@ -212,9 +216,12 @@ defmodule Kabeam.Setup do
   end
 
   # Asking for the number of processes is fast, unlike to look where they come from.
-  defp remember(%{left: left, older: older} = state, pid, data) do
+  defp remember(state, pid, data) do
+    {more?, state} = more_processes(state)
+    %{left: left, older: older} = state
+
     cond do
-      :erlang.system_info(:process_count) > state.count ->
+      more? ->
         size = state.left_size + byte_size(data) + @entry_size
 
         if size > @left_size,
@@ -227,6 +234,27 @@ defmodule Kabeam.Setup do
       true ->
         # Nothing is left, but the last failure may still be on its way.
         put(%{state | left: %{}, older: left, left_size: 0})
+    end
+  end
+
+  # Whether there are others than the `existing` ones. One of those may have ended, such as the
+  # last of what `setup/0` did. By the number alone, one that an input has left would then not
+  # be noticed, or be forgotten. As this can happen at any time, look only once.
+  defp more_processes(%{count: count} = state) do
+    running = :erlang.system_info(:process_count)
+    left? = state.left != %{} or state.older != %{}
+
+    cond do
+      running > count ->
+        {true, state}
+
+      running < count or left? or now() < state.settled ->
+        present = Process.list()
+        more = present -- state.existing
+        {more != [], put(%{state | count: length(present) - length(more)})}
+
+      true ->
+        {false, state}
     end
   end
 
