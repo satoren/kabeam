@@ -599,7 +599,7 @@ defmodule Kabeam.Engine do
   # The contents of corpus files not seen before.
   defp new_files(state) do
     dir = state.opts[:corpus_dir]
-    paths = if dir, do: Enum.reject(Files.list(dir), &(&1 in state.files)), else: []
+    paths = if dir, do: Files.list(dir, state.files), else: []
     # Another process may have deleted a file in the meantime.
     inputs = for path <- paths, {:ok, data} <- [File.read(path)], do: data
     {%{state | files: Enum.into(paths, state.files)}, inputs}
