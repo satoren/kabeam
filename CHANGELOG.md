@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Trying compared values and looking for new files in a large corpus take less time.
+- Mutating inputs, trying compared values and looking for new files in a large corpus take less time.
 
 ## 0.7.0
 
