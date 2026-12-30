@@ -230,32 +230,55 @@ defmodule Kabeam.Compare do
   end
 
   @doc "Up to `count` random variants of `data` in which one side of a pair replaces the other."
+  def candidates(_data, [], _count, _max_len), do: []
+
   def candidates(data, pairs, count, max_len) do
+    index = index(data, [])
+
     pairs
     |> Enum.take_random(@pairs)
-    |> Enum.flat_map(&replace(data, &1))
-    |> Enum.uniq()
+    |> Enum.flat_map(&replace(data, index, &1))
     |> Enum.reject(&(&1 == data or byte_size(&1) > max_len))
+    |> Enum.uniq()
     |> Enum.take_random(count)
   end
 
-  # Either side can come from the input.
-  defp replace(data, {:order, left, right}) do
-    replace(data, left, [right - 1, right, right + 1]) ++
-      replace(data, right, [left - 1, left, left + 1])
+  # Any two bytes that follow each other in the input. Most of what `replace/4` looks for is
+  # not there, and this tells it a lot faster than a search through a long input.
+  defp index(<<two::16, _::binary>> = data, acc) do
+    <<_, rest::binary>> = data
+    index(rest, [{two, []} | acc])
   end
 
-  defp replace(data, {:equal, left, right}),
-    do: replace(data, left, [right]) ++ replace(data, right, [left])
+  defp index(_data, acc), do: :maps.from_list(acc)
+
+  # False if `bytes` are not in the input for sure.
+  defp maybe_in?(<<two::16, _::binary>> = bytes, index),
+    do: is_map_key(index, two) and is_map_key(index, last_two(bytes))
+
+  defp maybe_in?(_bytes, _index), do: true
+
+  defp last_two(bytes),
+    do: bytes |> :erlang.binary_part(byte_size(bytes), -2) |> :binary.decode_unsigned()
+
+  # Either side can come from the input.
+  defp replace(data, index, {:order, left, right}) do
+    replace(data, index, left, [right - 1, right, right + 1]) ++
+      replace(data, index, right, [left - 1, left, left + 1])
+  end
+
+  defp replace(data, index, {:equal, left, right}),
+    do: replace(data, index, left, [right]) ++ replace(data, index, right, [left])
 
   # Nothing to replace: it can go anywhere.
-  defp replace(data, "", [to]),
+  defp replace(data, _index, "", [to]),
     do: [splice(data, :rand.uniform(byte_size(data) + 1) - 1, 0, to)]
 
   # Most values are not in the input, so look for `from` before encoding anything else.
-  defp replace(data, from, all_to) do
+  defp replace(data, index, from, all_to) do
     for encoding <- encodings(from),
         from = encode(encoding, from),
+        maybe_in?(from, index),
         {at, size} <- data |> :binary.matches(from) |> Enum.take_random(@places),
         to <- all_to,
         bytes = encode(encoding, to),
@@ -273,7 +296,10 @@ defmodule Kabeam.Compare do
 
   defp encode(:raw, n) when is_integer(n), do: Integer.to_string(n)
   defp encode(:upper, n) when is_integer(n) and n >= 0, do: Integer.to_string(n, 16)
-  defp encode(:lower, n) when is_integer(n) and n >= 0, do: String.downcase(encode(:upper, n))
+
+  defp encode(:lower, n) when is_integer(n) and n >= 0,
+    do: String.downcase(encode(:upper, n), :ascii)
+
   defp encode({_, size}, n) when not fits?(n, size), do: nil
   defp encode({:big, size}, n), do: <<n::size(size)>>
   defp encode({:little, size}, n), do: <<n::size(size)-little>>
