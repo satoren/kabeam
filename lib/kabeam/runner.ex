@@ -41,7 +41,7 @@ defmodule Kabeam.Runner do
     {pid, ref} =
       start(
         fn ->
-          Watch.trace(watch)
+          Watch.trace(watch, data)
           execute(target, data, allow)
         end,
         opts

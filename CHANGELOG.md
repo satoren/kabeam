@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - `mix fuzz.run --isolate` saves the input that takes down the whole VM, such as by a crash in a NIF.
 - A process that is not linked to the target and exceeds `--memory` is reported. Before, it was killed without a finding. Heap blowups in processes that the target starts have a stack trace.
@@ -17,7 +17,6 @@
 - With slow targets, shortening inputs could take most of the time instead of a quarter. That and measuring the time of an input again are limited now.
 - With `--keep-going` and `--max-time`, minimizing a finding takes at most a tenth of the time. Before, two hangs could take 40 seconds of a minute.
 - A hang is no longer now and then reported at a function that calls the loop, instead of at the loop itself.
-- With `unlinked: true`, a crash is no longer now and then missed, or reported for an input that did not cause it.
 - Findings can be replayed by several processes at the same time. Before, one that ended could take the memory limit from the others, or fail.
 
 ## 0.6.0
