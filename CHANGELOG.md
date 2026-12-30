@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - `mix fuzz.run --isolate` saves the input that takes down the whole VM, such as by a crash in a NIF.
 - A process that is not linked to the target and exceeds `--memory` is reported. Before, it was killed without a finding. Heap blowups in processes that the target starts have a stack trace.
